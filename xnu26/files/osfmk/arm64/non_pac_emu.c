@@ -1,0 +1,422 @@
+/*
+ * non_pac_emu.c - EL0 Non-PAC (ARMv8.2 SM8250) Compatibility Layer for xnu-12377
+ *
+ * Pure freestanding C (no OS headers required when built for host unit tests).
+ * XNU integration wrapper lives behind #ifdef KERNEL (see sleh_non_pac_handle()).
+ */
+#include "non_pac_emu.h"
+
+#define A64_NOP         0xD503201Fu
+#define A64_RET_X30     0xD65F03C0u
+#define A64_BR_BASE     0xD61F0000u
+#define A64_BLR_BASE    0xD63F0000u
+#define A64_LDR_UOFF64  0xF9400000u  /* LDR Xt, [Xn|SP, #uimm12*8] */
+#define A64_LDUR_64     0xF8400000u  /* LDUR Xt, [Xn|SP, #simm9] */
+#define A64_LDR_PRE_64  0xF8400C00u  /* LDR Xt, [Xn|SP, #simm9]! */
+
+static uint64_t
+non_pac_reg_read_xzr(const struct non_pac_regs *regs, uint8_t r)
+{
+	return (r == 31) ? 0ULL : regs->x[r];
+}
+
+static uint64_t
+non_pac_reg_read_sp(const struct non_pac_regs *regs, uint8_t r)
+{
+	return (r == 31) ? regs->sp : regs->x[r];
+}
+
+static void
+non_pac_reg_write_xzr(struct non_pac_regs *regs, uint8_t r, uint64_t val)
+{
+	if (r != 31) {
+		regs->x[r] = val;
+	}
+}
+
+static void
+non_pac_reg_write_sp(struct non_pac_regs *regs, uint8_t r, uint64_t val)
+{
+	if (r == 31) {
+		regs->sp = val;
+	} else {
+		regs->x[r] = val;
+	}
+}
+
+uint64_t
+non_pac_strip_ptr(uint64_t val)
+{
+	/*
+	 * For EL0 user addresses (VA[55] == 0), clear PAC bits [54:48] while
+	 * preserving TBI bits [63:56] (used by ObjC tagged pointers / malloc).
+	 * For kernel/high addresses (VA[55] == 1), set bits [54:48] to 1.
+	 */
+	if (((val >> 55) & 1ULL) == 0ULL) {
+		return val & 0xFF80FFFFFFFFFFFFULL;
+	}
+	return val | 0x007F000000000000ULL;
+}
+
+/*
+ * Deterministic 32-bit generic MAC for PACGA Xd, Xn, Xm:
+ * writes MAC in bits [63:32] and zeroes [31:0], matching ARMv8.3 semantics
+ * for a fixed per-boot key (consistent across repeated calls with equal inputs).
+ */
+static uint64_t
+non_pac_compute_ga(uint64_t data, uint64_t modifier)
+{
+	uint64_t h = data ^ 0x9E3779B97F4A7C15ULL;
+	h ^= (modifier + 0xBF58476D1CE4E5B9ULL + (h << 6) + (h >> 2));
+	h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9ULL;
+	h = (h ^ (h >> 27)) * 0x94D049BB133111EBULL;
+	h = h ^ (h >> 31);
+	return h << 32;
+}
+
+struct non_pac_decoded
+non_pac_decode(uint32_t insn)
+{
+	struct non_pac_decoded d = { 0 };
+
+	/* 1. Hint-space PAC/BTI instructions (already NOP on ARMv8.2 hardware) */
+	if (insn == 0xD50320FFu /* XPACLRI */ ||
+	    insn == 0xD503211Fu /* PACIA1716 */ || insn == 0xD503215Fu /* PACIB1716 */ ||
+	    insn == 0xD503219Fu /* AUTIA1716 */ || insn == 0xD50321DFu /* AUTIB1716 */ ||
+	    insn == 0xD503231Fu /* PACIAZ */    || insn == 0xD503233Fu /* PACIASP */ ||
+	    insn == 0xD503235Fu /* PACIBZ */    || insn == 0xD503237Fu /* PACIBSP */ ||
+	    insn == 0xD503239Fu /* AUTIAZ */    || insn == 0xD50323BFu /* AUTIASP */ ||
+	    insn == 0xD50323DFu /* AUTIBZ */    || insn == 0xD50323FFu /* AUTIBSP */ ||
+	    (insn & 0xFFFFFF1Fu) == 0xD503241Fu /* BTI */) {
+		d.action = NON_PAC_HINT_NOP;
+		d.kind = NON_PAC_KIND_HINT;
+		return d;
+	}
+
+	/* 2. RETAA / RETAB -> RET (x30) */
+	if (insn == 0xD65F0BFFu || insn == 0xD65F0FFFu) {
+		d.action = NON_PAC_REWRITE;
+		d.kind = NON_PAC_KIND_RET;
+		d.rn = 30;
+		d.key_b = (uint8_t)((insn >> 10) & 1u);
+		d.replacement = A64_RET_X30;
+		return d;
+	}
+
+	/*
+	 * 3. BRAAZ / BRABZ / BLRAAZ / BLRABZ (Z=0, op2=11111, op3=00001M, Rm=11111)
+	 *    BRAA  / BRAB  / BLRAA  / BLRAB  (Z=1, op2=11111, op3=00001M, Rm=mod)
+	 *
+	 * Encoding: 1101 011 Z 0 op 11111 00001 M Rn Rm
+	 *   op = 00 (BR), 01 (BLR)
+	 */
+	if ((insn & 0xFE9FF800u) == 0xD61F0800u) {
+		uint32_t z = (insn >> 24) & 1u;
+		uint32_t is_blr = (insn >> 21) & 1u;
+		uint32_t key_b = (insn >> 10) & 1u;
+		uint8_t rn = (uint8_t)((insn >> 5) & 31u);
+		uint8_t rm = (uint8_t)(insn & 31u);
+
+		/* For Z=0 (BRAAZ/BLRAAZ/etc.), Rm must be 11111 */
+		if (!z && rm != 31u) {
+			return d;
+		}
+		d.action = NON_PAC_REWRITE;
+		d.kind = is_blr ? NON_PAC_KIND_BLR : NON_PAC_KIND_BR;
+		d.rn = rn;
+		d.rm = z ? rm : 31u;
+		d.key_b = (uint8_t)key_b;
+		d.replacement = (is_blr ? A64_BLR_BASE : A64_BR_BASE) | ((uint32_t)rn << 5);
+		return d;
+	}
+
+	/*
+	 * 4. Data-processing (1 source): PACIA/IB/DA/DB, AUTIA/IB/DA/DB,
+	 *    PACIZA/IZB/DZA/DZB, AUTIZA/IZB/DZA/DZB, XPACI, XPACD
+	 *
+	 * Base: 0xDAC10000 (mask 0xFFFF0000):
+	 *   bits [15:14] = 00, [13:10] = 0000..1111 (PAC/AUT):
+	 *     bit 13 = Z (zero modifier -> Rn must be 31)
+	 *     bit 12 = AUT (0=PAC, 1=AUT)
+	 *     bit 11 = D (0=I-key, 1=D-key)
+	 *     bit 10 = B (0=A-key, 1=B-key)
+	 *   bits [15:10] = 010000 (XPACI, Rn=31), 010001 (XPACD, Rn=31)
+	 */
+	if ((insn & 0xFFFFC000u) == 0xDAC10000u) {
+		uint32_t op = (insn >> 10) & 0xFu;
+		uint32_t z = (op >> 3) & 1u;
+		uint8_t rn = (uint8_t)((insn >> 5) & 31u);
+		uint8_t rd = (uint8_t)(insn & 31u);
+
+		if (z && rn != 31u) {
+			return d;
+		}
+		d.action = NON_PAC_REWRITE;
+		d.kind = NON_PAC_KIND_PAC_DATA1;
+		d.rd = rd;
+		d.rn = rn;
+		d.is_data = (uint8_t)((op >> 1) & 1u);
+		d.key_b = (uint8_t)(op & 1u);
+		d.replacement = A64_NOP;
+		return d;
+	}
+	if ((insn & 0xFFFFFBE0u) == 0xDAC143E0u) {
+		/* XPACI (0xDAC143E0) / XPACD (0xDAC147E0) */
+		d.action = NON_PAC_REWRITE;
+		d.kind = NON_PAC_KIND_XPAC;
+		d.rd = (uint8_t)(insn & 31u);
+		d.is_data = (uint8_t)((insn >> 10) & 1u);
+		d.replacement = A64_NOP;
+		return d;
+	}
+
+	/*
+	 * 5. Data-processing (2 source): PACGA Xd, Xn, Xm|SP
+	 *    1001 1010 110 Rm[20:16] 001100 Rn[9:5] Rd[4:0]
+	 */
+	if ((insn & 0xFFE0FC00u) == 0x9AC03000u) {
+		d.action = NON_PAC_EMULATE;
+		d.kind = NON_PAC_KIND_PACGA;
+		d.rm = (uint8_t)((insn >> 16) & 31u);
+		d.rn = (uint8_t)((insn >> 5) & 31u);
+		d.rd = (uint8_t)(insn & 31u);
+		return d;
+	}
+
+	/*
+	 * 6. Load register (pointer authentication): LDRAA / LDRAB
+	 *    1111 1000 M[23] S[22] 1 imm9[20:12] W[11] 1 Rn[9:5] Rt[4:0]
+	 *    offset = SignExtend(S:imm9, 10) * 8  (range [-4096, +4088])
+	 */
+	if ((insn & 0xFF200400u) == 0xF8200400u) {
+		uint32_t m = (insn >> 23) & 1u;
+		uint32_t s = (insn >> 22) & 1u;
+		uint32_t imm9 = (insn >> 12) & 0x1FFu;
+		uint32_t w = (insn >> 11) & 1u;
+		int32_t simm10 = s ? (int32_t)(imm9 | ~0x1FFu) : (int32_t)imm9;
+		int64_t offset = (int64_t)simm10 * 8LL;
+		uint8_t rn = (uint8_t)((insn >> 5) & 31u);
+		uint8_t rt = (uint8_t)(insn & 31u);
+
+		d.kind = NON_PAC_KIND_LDRA;
+		d.key_b = (uint8_t)m;
+		d.writeback = (uint8_t)w;
+		d.rn = rn;
+		d.rd = rt;
+		d.offset = offset;
+
+		if (!w && offset >= 0 && offset <= 32760 && (offset & 7) == 0) {
+			/* LDR Xt, [Xn|SP, #uimm12*8] */
+			d.action = NON_PAC_REWRITE;
+			d.replacement = A64_LDR_UOFF64 | (((uint32_t)(offset >> 3)) << 10) |
+			    ((uint32_t)rn << 5) | (uint32_t)rt;
+		} else if (!w && offset >= -256 && offset <= 255) {
+			/* LDUR Xt, [Xn|SP, #simm9] */
+			uint32_t enc_imm9 = ((uint32_t)offset) & 0x1FFu;
+			d.action = NON_PAC_REWRITE;
+			d.replacement = A64_LDUR_64 | (enc_imm9 << 12) |
+			    ((uint32_t)rn << 5) | (uint32_t)rt;
+		} else if (w && offset >= -256 && offset <= 255 && (rt != rn || rn == 31)) {
+			/* LDR Xt, [Xn|SP, #simm9]! (skip unpredictable rt==rn unless rn==SP) */
+			uint32_t enc_imm9 = ((uint32_t)offset) & 0x1FFu;
+			d.action = NON_PAC_REWRITE;
+			d.replacement = A64_LDR_PRE_64 | (enc_imm9 << 12) |
+			    ((uint32_t)rn << 5) | (uint32_t)rt;
+		} else {
+			/* Out-of-range simm10 for standard LDR/LDUR: handle via trap emulation */
+			d.action = NON_PAC_EMULATE;
+		}
+		return d;
+	}
+
+	return d;
+}
+
+bool
+non_pac_try_rewrite_insn(uint32_t insn, uint32_t *out_insn)
+{
+	struct non_pac_decoded d = non_pac_decode(insn);
+	if (d.action == NON_PAC_REWRITE) {
+		*out_insn = d.replacement;
+		return true;
+	}
+	return false;
+}
+
+int
+non_pac_emulate(uint32_t insn, struct non_pac_regs *regs, non_pac_read64_fn read64, void *ctx)
+{
+	struct non_pac_decoded d;
+
+	if (insn == 0xD69F0BFFu || insn == 0xD69F0FFFu) {
+		return -2; /* ERETAA/ERETAB invalid in EL0 */
+	}
+
+	d = non_pac_decode(insn);
+	switch (d.kind) {
+	case NON_PAC_KIND_HINT:
+		regs->pc += 4;
+		return 0;
+
+	case NON_PAC_KIND_RET:
+		regs->pc = non_pac_strip_ptr(regs->x[30]);
+		return 0;
+
+	case NON_PAC_KIND_BR:
+		regs->pc = non_pac_strip_ptr(non_pac_reg_read_xzr(regs, d.rn));
+		return 0;
+
+	case NON_PAC_KIND_BLR: {
+		uint64_t target = non_pac_strip_ptr(non_pac_reg_read_xzr(regs, d.rn));
+		regs->x[30] = regs->pc + 4;
+		regs->pc = target;
+		return 0;
+	}
+
+	case NON_PAC_KIND_PAC_DATA1:
+	case NON_PAC_KIND_XPAC:
+		/* Strip any stray PAC bits in [54:48] while keeping TBI bits [63:56] */
+		non_pac_reg_write_xzr(regs, d.rd,
+		    non_pac_strip_ptr(non_pac_reg_read_xzr(regs, d.rd)));
+		regs->pc += 4;
+		return 0;
+
+	case NON_PAC_KIND_PACGA: {
+		uint64_t data = non_pac_reg_read_xzr(regs, d.rn);
+		uint64_t mod = non_pac_reg_read_sp(regs, d.rm);
+		non_pac_reg_write_xzr(regs, d.rd, non_pac_compute_ga(data, mod));
+		regs->pc += 4;
+		return 0;
+	}
+
+	case NON_PAC_KIND_LDRA: {
+		uint64_t base = non_pac_strip_ptr(non_pac_reg_read_sp(regs, d.rn));
+		uint64_t addr = (uint64_t)((int64_t)base + d.offset);
+		uint64_t val = 0;
+
+		if (!read64 || read64(addr, &val, ctx) != 0) {
+			return -1;
+		}
+		if (d.writeback) {
+			non_pac_reg_write_sp(regs, d.rn, addr);
+		}
+		non_pac_reg_write_xzr(regs, d.rd, val);
+		regs->pc += 4;
+		return 0;
+	}
+
+	default:
+		return 1;
+	}
+}
+
+#ifdef KERNEL
+#include <pexpert/arm64/board_config.h>
+
+#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
+#include <arm/misc_protos.h>
+#include <arm/thread.h>
+#include <arm64/proc_reg.h>
+#include <kern/debug.h>
+#include <kern/misc_protos.h>
+#include <kern/startup.h>
+#include <mach/vm_types.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include <vm/vm_kern.h>
+
+/*
+ * Boot-arg control:
+ *   non_pac_emu=0 : disabled
+ *   non_pac_emu=1 : emulate + log first 32 sites and power-of-two counts (default)
+ */
+static TUNABLE(uint32_t, g_non_pac_emu_mode, "non_pac_emu", 1);
+static uint64_t g_non_pac_emulated_cnt = 0;
+static uint32_t g_non_pac_log_cnt = 0;
+
+int sleh_non_pac_handle(arm_saved_state_t *state);
+
+static int
+xnu_non_pac_read64(uint64_t user_addr, uint64_t *out_val, void *ctx __unused)
+{
+	return copyin((user_addr_t)user_addr, out_val, sizeof(*out_val));
+}
+
+/*
+ * Called from osfmk/arm64/sleh.c handle_uncategorized() on EL0 64-bit
+ * synchronous ESR_EC=0x00 traps. Returns 0 if handled, non-zero to fall through.
+ */
+int
+sleh_non_pac_handle(arm_saved_state_t *state)
+{
+	arm_saved_state64_t *ss;
+	uint32_t insn = 0;
+	struct non_pac_regs regs;
+	struct non_pac_decoded d;
+	int rc;
+	int irqs_on;
+
+	if (g_non_pac_emu_mode == 0 || state == NULL || !is_saved_state64(state)) {
+		return 1;
+	}
+	ss = saved_state64(state);
+	if ((ss->pc & 3ULL) != 0) {
+		return 1;
+	}
+	if (copyin((user_addr_t)ss->pc, &insn, sizeof(insn)) != 0) {
+		return 1;
+	}
+
+	d = non_pac_decode(insn);
+	if (d.action == NON_PAC_UNHANDLED) {
+		return 1;
+	}
+
+	for (unsigned i = 0; i < 29; i++) {
+		regs.x[i] = ss->x[i];
+	}
+	regs.x[29] = ss->fp;
+	regs.x[30] = ss->lr;
+	regs.sp = ss->sp;
+	regs.pc = ss->pc;
+
+	irqs_on = SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state)) ? 1 : 0;
+	rc = non_pac_emulate(insn, &regs, xnu_non_pac_read64, NULL);
+	if (rc == 0) {
+		uint64_t n = os_atomic_inc(&g_non_pac_emulated_cnt, relaxed);
+		uint32_t logged = os_atomic_load(&g_non_pac_log_cnt, relaxed);
+		if (logged < 32 || (n & (n - 1)) == 0) {
+			if (logged < 32) {
+				os_atomic_inc(&g_non_pac_log_cnt, relaxed);
+			}
+			if (irqs_on) {
+				printf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
+				    (unsigned long long)n, (unsigned long long)ss->pc,
+				    insn, (int)d.kind, (unsigned long long)regs.pc);
+			} else {
+				kprintf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
+				    (unsigned long long)n, (unsigned long long)ss->pc,
+				    insn, (int)d.kind, (unsigned long long)regs.pc);
+			}
+		}
+		for (unsigned i = 0; i < 29; i++) {
+			ss->x[i] = regs.x[i];
+		}
+		ss->fp = regs.x[29];
+		ss->lr = regs.x[30];
+		ss->sp = regs.sp;
+		ss->pc = regs.pc;
+		return 0;
+	}
+
+	if (irqs_on) {
+		printf("non_pac_emu: unhandled rc=%d pc=0x%llx insn=0x%08x\n",
+		    rc, (unsigned long long)ss->pc, insn);
+	} else {
+		kprintf("non_pac_emu: unhandled rc=%d pc=0x%llx insn=0x%08x\n",
+		    rc, (unsigned long long)ss->pc, insn);
+	}
+	return 1;
+}
+#endif /* defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC) */
+#endif /* KERNEL */

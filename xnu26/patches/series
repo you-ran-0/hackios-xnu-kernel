@@ -98,3 +98,4 @@
 96-pexpert%arm%pe_bootargs.c.patch
 97-osfmk%arm64%sptm%arm_init_sptm.c.patch
 98-bsd%kern%kern_sysctl.c.patch
+99-osfmk%arm64%sleh.c-non-pac.patch

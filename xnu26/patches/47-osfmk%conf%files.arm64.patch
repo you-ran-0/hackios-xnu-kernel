@@ -17,7 +17,7 @@ index 878b5154e704..20da6c5a571e 100644
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
  osfmk/arm/caches.c		standard
-@@ -129,3 +129,8 @@ osfmk/kern/ecc_init.c		standard
+@@ -129,3 +129,9 @@ osfmk/kern/ecc_init.c		standard
  osfmk/kern/ecc_logging.c	optional config_ecc_logging
  
  osfmk/kern/memory_error_logging.c	standard
@@ -26,3 +26,4 @@ index 878b5154e704..20da6c5a571e 100644
 +osfmk/arm64/user_exception_trace.c	standard
 +osfmk/arm64/gic_v3_irq.c	optional nos_arm_asm
 +osfmk/arm64/psci_smp.c	optional nos_arm_asm
++osfmk/arm64/non_pac_emu.c	standard

@@ -1,0 +1,106 @@
+name: build-xnu26-c2q
+
+# Cloud macOS build workflow for SM-N9860 (c2q / SM8250-AB) xnu-12377.121.6 kernel.
+# Mirrors hackios-xnu-kernel README build sequence + c2q EL0 non-PAC compatibility layer.
+# No Apple IPSW or proprietary binaries are stored in the repository.
+
+on:
+  push:
+    branches:
+      - c2q-port
+    paths:
+      - "xnu26/**"
+      - "xnu/files/**"
+      - "xnu-deps/**"
+      - ".github/workflows/build-xnu26-c2q.yml"
+  workflow_dispatch:
+    inputs:
+      kernel_config:
+        description: "XNU kernel configuration"
+        type: choice
+        options: ["DEVELOPMENT", "RELEASE"]
+        default: "DEVELOPMENT"
+      runner:
+        description: "GitHub macOS runner"
+        type: choice
+        options: ["macos-26", "macos-15", "macos-15-intel"]
+        default: "macos-26"
+
+concurrency:
+  group: build-xnu26-c2q-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-xnu26:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host prerequisites
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          set -euo pipefail
+          brew install make unifdef || true
+          command -v gmake
+          gmake --version | head -n 1
+          command -v unifdef
+          xcode-select -p
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Apply xnu-12377.121.6 patches (including c2q non_pac_emu)
+        run: |
+          set -euo pipefail
+          chmod +x xnu26/apply.sh xnu26/deps-macos.sh xnu26/build-macos.sh xnu26/xcrun
+          xnu26/apply.sh
+
+      - name: Stage 1 dependencies (AvailabilityVersions, libdispatch, libpthread, SDK)
+        run: |
+          set -euo pipefail
+          xnu26/deps-macos.sh --stage1
+
+      - name: Export kernel headers
+        run: |
+          set -euo pipefail
+          MAKE=gmake NO_WIFI=1 KERNEL_CONFIG="${{ inputs.kernel_config || 'DEVELOPMENT' }}" \
+            xnu26/build-macos.sh exporthdrs installhdrs
+
+      - name: Stage 2 static libraries (libfirehose_kernel.a, libpthread_kext.a)
+        run: |
+          set -euo pipefail
+          xnu26/deps-macos.sh --stage2
+
+      - name: Build xnu-12377.121.6 arm64 kernel for c2q
+        run: |
+          set -euo pipefail
+          MAKE=gmake NO_WIFI=1 KERNEL_CONFIG="${{ inputs.kernel_config || 'DEVELOPMENT' }}" \
+            xnu26/build-macos.sh
+
+      - name: Verify non_pac_emu compiled and collect kernel artifact
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          CFG_LC="$(echo "${{ inputs.kernel_config || 'DEVELOPMENT' }}" | tr 'A-Z' 'a-z')"
+          CFG_UC="${{ inputs.kernel_config || 'DEVELOPMENT' }}"
+          OBJROOT="xnu-src/xnu-12377.121.6/BUILD/obj/${CFG_UC}_ARM64_BCM2837"
+          K="$OBJROOT/mach.${CFG_LC}.bcm2837"
+          ls -lh "$K"
+          echo "--- Checking non_pac_emu object & symbol ---"
+          find "$OBJROOT" -name "non_pac_emu.o" | tee /dev/stderr | grep -q "non_pac_emu.o"
+          nm -g "$K" | grep -E "sleh_non_pac_handle|non_pac_decode|non_pac_emulate"
+          cp -f "$K" out/mach-c2q-xnu26.bin
+          shasum -a 256 out/mach-c2q-xnu26.bin | tee out/mach-c2q-xnu26.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c2q-xnu26-kernel
+          retention-days: 30
+          path: out/

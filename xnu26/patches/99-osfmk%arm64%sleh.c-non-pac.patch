@@ -1,0 +1,28 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -167,6 +167,10 @@ static inline uint64_t fault_addr_bitmask(unsigned int bit_from, unsigned int bi
+ static void handle_bti_fail(arm_saved_state_t *state, uint64_t esr);
+ extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
+ 
++#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
++extern int sleh_non_pac_handle(arm_saved_state_t *state);
++#endif
++
+ static void handle_uncategorized(arm_saved_state_t *);
+ 
+ static void handle_kernel_breakpoint(arm_saved_state_t *, uint64_t);
+@@ -1191,6 +1195,13 @@ handle_uncategorized(arm_saved_state_t *state)
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 
++#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
++	/* SM8250 (c2q) non-PAC EL0 compatibility layer for iOS 26 arm64e userland */
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && sleh_non_pac_handle(state) == 0) {
++		return;
++	}
++#endif
++
+ #if CONFIG_DTRACE
+ 
+ 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
