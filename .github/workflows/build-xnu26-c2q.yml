@@ -23,8 +23,8 @@ on:
       runner:
         description: "GitHub macOS runner"
         type: choice
-        options: ["macos-26", "macos-15", "macos-15-intel"]
-        default: "macos-26"
+        options: ["macos-26-intel", "macos-15-intel", "macos-26", "macos-15"]
+        default: "macos-26-intel"
 
 concurrency:
   group: build-xnu26-c2q-${{ github.ref }}
@@ -35,7 +35,7 @@ permissions:
 
 jobs:
   build-xnu26:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     timeout-minutes: 180
     steps:
       - name: Checkout repository
