@@ -49,12 +49,21 @@ jobs:
         run: |
           set -euo pipefail
           brew install make unifdef || true
-          command -v gmake
-          gmake --version | head -n 1
+          # xnu26/patches/01-Makefile.patch calls `nproc` (absent on stock macOS)
+          if ! command -v nproc >/dev/null 2>&1; then
+            mkdir -p "$HOME/.local/bin"
+            printf '#!/bin/sh\nexec /usr/sbin/sysctl -n hw.logicalcpu\n' > "$HOME/.local/bin/nproc"
+            chmod +x "$HOME/.local/bin/nproc"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.local/bin:$PATH"
+          fi
+          command -v nproc && nproc
+          command -v gmake && gmake --version | head -n 1
           command -v unifdef
           xcode-select -p
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          df -h .
 
       - name: Apply xnu-12377.121.6 patches (including c2q non_pac_emu)
         run: |
