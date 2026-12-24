@@ -6,7 +6,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  extern kern_return_t arm_fast_fault(pmap_t, vm_map_address_t, vm_prot_t, bool, bool);
  
 +#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
-+extern int sleh_non_pac_handle(arm_saved_state_t *state);
++extern int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
 +#endif
 +
  static void handle_uncategorized(arm_saved_state_t *);
@@ -18,7 +18,7 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
  
 +#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
 +	/* SM8250 (c2q) non-PAC EL0 compatibility layer for iOS 26 arm64e userland */
-+	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && sleh_non_pac_handle(state) == 0) {
++	if (PSR64_IS_USER64(get_saved_state_cpsr(state)) && sleh_non_pac_handle(state, instr) == 0) {
 +		return;
 +	}
 +#endif

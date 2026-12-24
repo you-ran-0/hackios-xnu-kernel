@@ -320,21 +320,36 @@ non_pac_emulate(uint32_t insn, struct non_pac_regs *regs, non_pac_read64_fn read
 #include <kern/debug.h>
 #include <kern/misc_protos.h>
 #include <kern/startup.h>
+#include <kern/thread.h>
 #include <mach/vm_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <vm/pmap.h>
 #include <vm/vm_kern.h>
+#include <vm/vm_map.h>
+
+extern vm_offset_t phystokv(uint64_t pa);
+#ifndef disable_preemption
+extern void _disable_preemption(void);
+extern void _enable_preemption(void);
+#define disable_preemption() _disable_preemption()
+#define enable_preemption()  _enable_preemption()
+#endif
 
 /*
  * Boot-arg control:
  *   non_pac_emu=0 : disabled
  *   non_pac_emu=1 : emulate + log first 32 sites and power-of-two counts (default)
+ *   non_pac_emu=2 : 1-to-1 in-place rewrite on first trap (native speed fast path)
  */
 static TUNABLE(uint32_t, g_non_pac_emu_mode, "non_pac_emu", 1);
 static uint64_t g_non_pac_emulated_cnt = 0;
 static uint32_t g_non_pac_log_cnt = 0;
+static uint64_t g_non_pac_rewrite_cnt = 0;
+static uint32_t g_non_pac_rewrite_log_cnt = 0;
+static uint32_t g_non_pac_skip_log_cnt = 0;
 
-int sleh_non_pac_handle(arm_saved_state_t *state);
+int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
 
 static int
 xnu_non_pac_read64(uint64_t user_addr, uint64_t *out_val, void *ctx __unused)
@@ -342,17 +357,118 @@ xnu_non_pac_read64(uint64_t user_addr, uint64_t *out_val, void *ctx __unused)
 	return copyin((user_addr_t)user_addr, out_val, sizeof(*out_val));
 }
 
+static uint64_t
+xnu_non_pac_ss_reg(const arm_saved_state64_t *ss, uint8_t r, bool r31_is_sp)
+{
+	if (r == 31u) {
+		return r31_is_sp ? ss->sp : 0ULL;
+	}
+	if (r == 29u) {
+		return ss->fp;
+	}
+	if (r == 30u) {
+		return ss->lr;
+	}
+	return ss->x[r];
+}
+
+static bool
+xnu_non_pac_rewrite_safe(struct non_pac_decoded d, const arm_saved_state64_t *ss)
+{
+	uint64_t val = 0;
+
+	if (d.action != NON_PAC_REWRITE) {
+		return false;
+	}
+	switch (d.kind) {
+	case NON_PAC_KIND_RET:
+		val = ss->lr;
+		break;
+	case NON_PAC_KIND_BR:
+	case NON_PAC_KIND_BLR:
+		val = xnu_non_pac_ss_reg(ss, d.rn, false);
+		break;
+	case NON_PAC_KIND_LDRA:
+		val = xnu_non_pac_ss_reg(ss, d.rn, true);
+		break;
+	case NON_PAC_KIND_PAC_DATA1:
+	case NON_PAC_KIND_XPAC:
+		val = xnu_non_pac_ss_reg(ss, d.rd, false);
+		break;
+	default:
+		return false;
+	}
+	/* Only rewrite when bits [54:48] are already canonical (no active PAC tag). */
+	if (((val >> 55) & 1ULL) == 0ULL) {
+		return (val & 0x007F000000000000ULL) == 0ULL;
+	}
+	return (val & 0x007F000000000000ULL) == 0x007F000000000000ULL;
+}
+
+/*
+ * Attempt an atomic 1-to-1 instruction rewrite in the faulting user page.
+ * Returns:
+ *   1 : newly rewritten (caller may return directly to ss->pc)
+ *   2 : already rewritten by another CPU (caller may return directly to ss->pc)
+ *   0 : not rewritten (fall back to trap emulation)
+ */
+static int
+xnu_non_pac_try_rewrite(uint64_t pc_untagged, uint32_t orig_insn, uint32_t new_insn)
+{
+	vm_map_t map = current_map();
+	int result = 0;
+
+	if (map == NULL) {
+		return 0;
+	}
+	disable_preemption();
+	pmap_t pmap = vm_map_pmap(map);
+	if (pmap != NULL) {
+		ppnum_t ppn = pmap_find_phys(pmap, (addr64_t)pc_untagged);
+		if (ppn != 0) {
+			uint64_t pa = ((uint64_t)ppn << PAGE_SHIFT) | (pc_untagged & PAGE_MASK);
+			vm_offset_t kva = phystokv(pa);
+			if (kva != 0) {
+				volatile uint32_t *slot = (volatile uint32_t *)kva;
+				uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+				if (cur == orig_insn) {
+					__atomic_store_n(slot, new_insn, __ATOMIC_RELEASE);
+					__asm__ volatile (
+						"dc cvau, %0\n"
+						"dsb ish\n"
+						"ic ivau, %1\n"
+						"dsb ish\n"
+						"isb\n"
+						:: "r" (kva), "r" (pc_untagged)
+						: "memory");
+					result = 1;
+				} else if (cur == new_insn) {
+					__asm__ volatile (
+						"ic ivau, %0\n"
+						"dsb ish\n"
+						"isb\n"
+						:: "r" (pc_untagged)
+						: "memory");
+					result = 2;
+				}
+			}
+		}
+	}
+	enable_preemption();
+	return result;
+}
+
 /*
  * Called from osfmk/arm64/sleh.c handle_uncategorized() on EL0 64-bit
  * synchronous ESR_EC=0x00 traps. Returns 0 if handled, non-zero to fall through.
  */
 int
-sleh_non_pac_handle(arm_saved_state_t *state)
+sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 {
 	arm_saved_state64_t *ss;
-	uint32_t insn = 0;
 	struct non_pac_regs regs;
 	struct non_pac_decoded d;
+	uint64_t pc_untagged;
 	int rc;
 	int irqs_on;
 
@@ -363,13 +479,46 @@ sleh_non_pac_handle(arm_saved_state_t *state)
 	if ((ss->pc & 3ULL) != 0) {
 		return 1;
 	}
-	if (copyin((user_addr_t)ss->pc, &insn, sizeof(insn)) != 0) {
-		return 1;
-	}
 
 	d = non_pac_decode(insn);
 	if (d.action == NON_PAC_UNHANDLED) {
 		return 1;
+	}
+
+	irqs_on = SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state)) ? 1 : 0;
+	pc_untagged = ss->pc & 0x00FFFFFFFFFFFFFFULL;
+
+	if (g_non_pac_emu_mode >= 2 && d.action == NON_PAC_REWRITE) {
+		if (xnu_non_pac_rewrite_safe(d, ss)) {
+			int rw = xnu_non_pac_try_rewrite(pc_untagged, insn, d.replacement);
+			if (rw > 0) {
+				if (rw == 1) {
+					uint64_t n = os_atomic_inc(&g_non_pac_rewrite_cnt, relaxed);
+					uint32_t logged = os_atomic_load(&g_non_pac_rewrite_log_cnt, relaxed);
+					if (logged < 32 || (n & (n - 1)) == 0) {
+						if (logged < 32) {
+							os_atomic_inc(&g_non_pac_rewrite_log_cnt, relaxed);
+						}
+						if (irqs_on) {
+							printf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
+							    (unsigned long long)n, (unsigned long long)pc_untagged,
+							    insn, d.replacement, (int)d.kind);
+						} else {
+							kprintf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
+							    (unsigned long long)n, (unsigned long long)pc_untagged,
+							    insn, d.replacement, (int)d.kind);
+						}
+					}
+				}
+				return 0;
+			}
+		} else if (os_atomic_load(&g_non_pac_skip_log_cnt, relaxed) < 8) {
+			os_atomic_inc(&g_non_pac_skip_log_cnt, relaxed);
+			if (irqs_on) {
+				printf("non_pac_emu: skip rw (tagged) pc=0x%llx insn=0x%08x kind=%d\n",
+				    (unsigned long long)pc_untagged, insn, (int)d.kind);
+			}
+		}
 	}
 
 	for (unsigned i = 0; i < 29; i++) {
@@ -380,23 +529,24 @@ sleh_non_pac_handle(arm_saved_state_t *state)
 	regs.sp = ss->sp;
 	regs.pc = ss->pc;
 
-	irqs_on = SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state)) ? 1 : 0;
 	rc = non_pac_emulate(insn, &regs, xnu_non_pac_read64, NULL);
 	if (rc == 0) {
-		uint64_t n = os_atomic_inc(&g_non_pac_emulated_cnt, relaxed);
-		uint32_t logged = os_atomic_load(&g_non_pac_log_cnt, relaxed);
-		if (logged < 32 || (n & (n - 1)) == 0) {
-			if (logged < 32) {
-				os_atomic_inc(&g_non_pac_log_cnt, relaxed);
-			}
-			if (irqs_on) {
-				printf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
-				    (unsigned long long)n, (unsigned long long)ss->pc,
-				    insn, (int)d.kind, (unsigned long long)regs.pc);
-			} else {
-				kprintf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
-				    (unsigned long long)n, (unsigned long long)ss->pc,
-				    insn, (int)d.kind, (unsigned long long)regs.pc);
+		if (g_non_pac_emu_mode == 1) {
+			uint64_t n = os_atomic_inc(&g_non_pac_emulated_cnt, relaxed);
+			uint32_t logged = os_atomic_load(&g_non_pac_log_cnt, relaxed);
+			if (logged < 32 || (n & (n - 1)) == 0) {
+				if (logged < 32) {
+					os_atomic_inc(&g_non_pac_log_cnt, relaxed);
+				}
+				if (irqs_on) {
+					printf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
+					    (unsigned long long)n, (unsigned long long)ss->pc,
+					    insn, (int)d.kind, (unsigned long long)regs.pc);
+				} else {
+					kprintf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
+					    (unsigned long long)n, (unsigned long long)ss->pc,
+					    insn, (int)d.kind, (unsigned long long)regs.pc);
+				}
 			}
 		}
 		for (unsigned i = 0; i < 29; i++) {
