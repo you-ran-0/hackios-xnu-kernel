@@ -37,14 +37,14 @@ mc_ce_init(void)
 	uint64_t aes_val = (isar0 >> 4) & 0xf;
 	uint64_t sha1_val = (isar0 >> 8) & 0xf;
 	uint64_t sha2_val = (isar0 >> 12) & 0xf;
-	uint64_t sha512_val = (isar0 >> 16) & 0xf;
 	uint64_t rndr_val = (isar0 >> 60) & 0xf;
 
 	mc_ce_caps.has_aes = (aes_val >= 1);
 	mc_ce_caps.has_pmull = (aes_val >= 2);
 	mc_ce_caps.has_sha1 = (sha1_val >= 1);
 	mc_ce_caps.has_sha256 = (sha2_val >= 1);
-	mc_ce_caps.has_sha512 = (sha512_val >= 1);
+	/* ARMv8 ID_AA64ISAR0_EL1.SHA2 [15:12] >= 2 indicates SHA-512; [19:16] is SHA3. */
+	mc_ce_caps.has_sha512 = (sha2_val >= 2);
 	mc_ce_caps.has_rndr = (rndr_val >= 1);
 #else
 	mc_ce_caps.has_aes = true;

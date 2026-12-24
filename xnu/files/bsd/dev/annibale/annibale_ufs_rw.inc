@@ -921,6 +921,9 @@ annibale_ufs_sync_rtc(void)
 			return;
 		}
 	}
+	if (!annibale_platform_is_annibale()) {
+		return;
+	}
 
 	uint8_t *sec = kalloc_data(4096, Z_WAITOK);
 	if (sec == NULL) return;

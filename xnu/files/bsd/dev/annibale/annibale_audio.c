@@ -37,6 +37,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_input.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -392,21 +393,23 @@ annibale_audio_init(void)
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
 	annibale_virtio_sound_init();
-	annibale_haptic_init();
-	annibale_buttons_init();
-	annibale_battery_init();
-	annibale_torch_init();
-	extern void annibale_adsp_init(void);
-	extern void annibale_audio_reach_init(void);
-	extern void annibale_mic_init(void);
-	extern void annibale_camera_init(void);
-	extern void annibale_iris_init(void);
-	annibale_adsp_init();
-	annibale_audio_reach_init();
-	annibale_mic_init();
-	annibale_camera_init();
-	annibale_iris_init();
-	mhi_pcie_init();
-	adreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
+	if (annibale_platform_is_annibale()) {
+		annibale_haptic_init();
+		annibale_buttons_init();
+		annibale_battery_init();
+		annibale_torch_init();
+		extern void annibale_adsp_init(void);
+		extern void annibale_audio_reach_init(void);
+		extern void annibale_mic_init(void);
+		extern void annibale_camera_init(void);
+		extern void annibale_iris_init(void);
+		annibale_adsp_init();
+		annibale_audio_reach_init();
+		annibale_mic_init();
+		annibale_camera_init();
+		annibale_iris_init();
+		mhi_pcie_init();
+		adreno8_init();                   /* boot-arg adreno8=N: the Adreno 830's stepper, on this phone (bsd/dev/adreno8.c) */
+	}
 	annibale_outbox_init();            /* boot-arg outbox_mb=N: memory in one piece for kern.annibale.outbox (annibale_threads.c) */
 }

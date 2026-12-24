@@ -527,10 +527,12 @@ MiniIOMobileFramebufferDCSWanted(void)
 }
 
 /* From flip_start, MDSS mapped and its register clocks on. The checks run on a thread call: boot goes on. */
+extern "C" bool annibale_platform_is_annibale(void);
+
 static void
 dcs_start(void)
 {
-	if (gDcs == 0) {
+	if (gDcs == 0 || !annibale_platform_is_annibale()) {
 		return;
 	}
 	dcs.dsi = ml_io_map(DCS_DSI0_PHYS, DCS_DSI_SIZE);
