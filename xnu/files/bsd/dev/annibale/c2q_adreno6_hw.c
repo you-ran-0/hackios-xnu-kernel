@@ -1056,23 +1056,28 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 	g_wr(c->kgsl, A6_CP_APRIV_CNTL, (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1));
 	g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
 
-	/* 6. Load a650_sqe.fw (0x16dd112) & start CP */
+	/* 6. Configure GPU SMMU aperture (adreno_hw_init) and load a650_sqe.fw (skip 4-byte header!) */
+	uint64_t ans = 0;
+	int32_t ap = c2q_scm_call(0x42000c1bULL, 4ULL, 0xffff0000ULL, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &ans);
+	c2q_gpu_say("c2q_adreno6: s5 SMMU aperture SCM st=%d ans=%#llx\n", ap, (unsigned long long)ans);
+
 	uint64_t sqe_sz = 0;
 	int disk = -1;
 	const uint8_t *sqe = annibale_image_file("fw", "a650_sqe.fw", &sqe_sz, &disk);
-	if (!sqe || sqe_sz < 1024u || sqe_sz > c->sqe_bo.size) {
+	if (!sqe || sqe_sz < 1024u || (sqe_sz - 4u) > c->sqe_bo.size) {
 		c2q_gpu_say("c2q_adreno6: s5 missing/bad fw/a650_sqe.fw (%llu)\n", (unsigned long long)sqe_sz);
 		return false;
 	}
-	memcpy((void *)c->sqe_bo.va, sqe, (size_t)sqe_sz);
-	c2q_a650_clean_range(c->sqe_bo.va, (size_t)sqe_sz);
-	c2q_gpu_say("c2q_adreno6: s5 SQE loaded %llu B ver_w1=%#x from md%d\n",
-	    (unsigned long long)sqe_sz, ((const uint32_t *)sqe)[1], disk);
+	/* Linux adreno_fw_create_bo() skips the leading 4-byte size/padding word (w0=0). */
+	memcpy((void *)c->sqe_bo.va, sqe + 4u, (size_t)(sqe_sz - 4u));
+	c2q_a650_clean_range(c->sqe_bo.va, (size_t)(sqe_sz - 4u));
+	c2q_gpu_say("c2q_adreno6: s5 SQE loaded %llu B (skipped 4B hdr) w0=%#x from md%d\n",
+	    (unsigned long long)(sqe_sz - 4u), ((const uint32_t *)(sqe + 4u))[0], disk);
 
 	c->rb0_wptr = 0;
 	g_wr64(c->kgsl, A6_CP_SQE_INSTR_BASE, c->sqe_bo.iova);
 	g_wr64(c->kgsl, A6_CP_RB_BASE, c->rb0_bo.iova);
-	g_wr(c->kgsl, A6_CP_RB_CNTL, 12u | (2u << 8)); /* 32 KiB RB, 16 B block, APRIV RPTR shadow on */
+	g_wr(c->kgsl, A6_CP_RB_CNTL, 12u | (2u << 8)); /* 32 KiB RB, 32 B block, APRIV RPTR shadow on */
 	g_wr64(c->kgsl, A6_CP_RB_RPTR_ADDR, c->rptr_bo.iova);
 	g_wr(c->kgsl, A6_CP_RB_WPTR, 0u);
 	g_wr(c->kgsl, A6_CP_SQE_CNTL, 1u);
@@ -1083,12 +1088,14 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 	};
 	c2q_rb0_push(c, init_pkt, (uint32_t)(sizeof(init_pkt) / 4u));
 	if (!c2q_rb0_wait_idle(c, 50000)) {
-		c2q_gpu_say("c2q_adreno6: s5 CP_ME_INIT failed\n");
+		c2q_gpu_say("c2q_adreno6: s5 CP_ME_INIT failed (int0=%#x cp_int=%#x rbbm3=%#x)\n",
+		    g_rd(c->kgsl, A6_RBBM_INT_0_STATUS), g_rd(c->kgsl, A6_CP_INTERRUPT_STATUS),
+		    g_rd(c->kgsl, A6_RBBM_STATUS3));
 		return false;
 	}
 	c2q_gpu_say("c2q_adreno6: s5 CP_ME_INIT OK! rptr=%u\n", g_rd(c->kgsl, A6_CP_RB_RPTR));
 
-	/* 7. ZAP PAS 13 auth + CP_SET_SECURE_MODE(0) + SMMU aperture SCM */
+	/* 7. ZAP PAS 13 auth + CP_SET_SECURE_MODE(0) */
 	if (!c2q_zap_auth(c)) {
 		return false;
 	}
@@ -1098,10 +1105,7 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 		c2q_gpu_say("c2q_adreno6: s5 CP_SET_SECURE_MODE(0) failed\n");
 		return false;
 	}
-	uint64_t ans = 0;
-	int32_t ap = c2q_scm_call(0x42000c1bULL, 4ULL, 0xffff0000ULL, 0xffffffffULL, 0xffffffffULL, 0xffffffffULL, &ans);
-	c2q_gpu_say("c2q_adreno6: s5 SMMU aperture SCM st=%d ans=%#llx trust=%#x\n",
-	    ap, (unsigned long long)ans, g_rd(c->kgsl, A6_RBBM_SECVID_TRUST_CNTL));
+	c2q_gpu_say("c2q_adreno6: s5 trust=%#x\n", g_rd(c->kgsl, A6_RBBM_SECVID_TRUST_CNTL));
 
 	c->gx_up = true;
 	c2q_gpu_say("c2q_adreno6: s5 PASS (GX+SQE+ZAP live)\n");
