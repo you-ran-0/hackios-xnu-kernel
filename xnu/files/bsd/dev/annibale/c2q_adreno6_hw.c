@@ -515,24 +515,28 @@ hfi_send_msg(struct c2q_a650_ctx *c, uint32_t id, void *data, uint32_t bytes, co
 
 	uint32_t info = 0;
 	if (!poll_mask(c->gmu, G_GMU2HOST_INTR_INFO, 1u, 1u, 50000, &info)) {
-		c2q_gpu_say("c2q_adreno6: HFI %s seq=%u timeout info=%#x ao=%#x fw_res=%#x\n",
-		    name, seq, info, g_rd(c->gmu, G_AO_HOST_INTERRUPT_STATUS),
-		    g_rd(c->gmu, G_CM3_FW_INIT_RESULT));
+		c2q_gpu_say("c2q_adreno6: HFI %s seq=%u timeout info=%#x hfi_st=%#x ao=%#x fw_res=%#x\n",
+		    name, seq, info, g_rd(c->gmu, G_HFI_CTRL_STATUS),
+		    g_rd(c->gmu, G_AO_HOST_INTERRUPT_STATUS), g_rd(c->gmu, G_CM3_FW_INIT_RESULT));
 		smmu_dump_fault(c, &c->gmu_sp);
 		return false;
 	}
 	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 1u);
 
+	uint32_t last_hdr = 0, last_ret = 0, last_err = 0, last_ri = 0, last_wi = 0;
 	for (int tries = 0; tries < 8; tries++) {
 		c2q_a650_inval_range((vm_offset_t)rx, sizeof(*rx));
 		c2q_a650_inval_range((vm_offset_t)rxd, 0x1000u);
-		if (rx->read_index == rx->write_index) {
+		last_ri = rx->read_index;
+		last_wi = rx->write_index;
+		if (last_ri == last_wi) {
 			break;
 		}
-		uint32_t ri = rx->read_index;
+		uint32_t ri = last_ri;
 		uint32_t hdr = rxd[ri];
 		uint32_t rdw = (hdr >> 8) & 0xffu;
 		uint32_t rid = hdr & 0xffu;
+		uint32_t rtype = (hdr >> 16) & 0xfu;
 		struct c2q_hfi_resp resp = { 0 };
 		uint32_t take = rdw < (sizeof(resp) >> 2) ? rdw : (sizeof(resp) >> 2);
 		for (uint32_t i = 0; i < rdw; i++) {
@@ -543,17 +547,23 @@ hfi_send_msg(struct c2q_a650_ctx *c, uint32_t id, void *data, uint32_t bytes, co
 		ri = ((ri + 3u) & ~3u) % rx->size;
 		rx->read_index = ri;
 		c2q_a650_clean_range((vm_offset_t)rx, sizeof(*rx));
+		last_hdr = hdr;
+		last_ret = resp.ret_header;
+		last_err = resp.error;
 
 		if (rid == C2Q_HFI_F2H_MSG_ERROR) {
 			c2q_gpu_say("c2q_adreno6: HFI FW ERROR code=%#x\n", resp.ret_header);
 			continue;
 		}
-		if (rid == C2Q_HFI_F2H_MSG_ACK && ((resp.ret_header >> 20) & 0xfffu) == seq) {
-			c2q_gpu_say("c2q_adreno6: HFI %s seq=%u ACK err=%u\n", name, seq, resp.error);
+		if ((rid == C2Q_HFI_F2H_MSG_ACK || rtype == 1u) &&
+		    ((resp.ret_header >> 20) & 0xfffu) == seq) {
+			c2q_gpu_say("c2q_adreno6: HFI %s seq=%u ACK (hdr=%#x) err=%u\n",
+			    name, seq, hdr, resp.error);
 			return resp.error == 0;
 		}
 	}
-	c2q_gpu_say("c2q_adreno6: HFI %s seq=%u no matching ACK\n", name, seq);
+	c2q_gpu_say("c2q_adreno6: HFI %s seq=%u no matching ACK (info=%#x hfi_st=%#x ri=%u wi=%u hdr=%#x ret=%#x err=%u)\n",
+	    name, seq, info, g_rd(c->gmu, G_HFI_CTRL_STATUS), last_ri, last_wi, last_hdr, last_ret, last_err);
 	return false;
 }
 
@@ -695,6 +705,18 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 		return false;
 	}
 	c2q_gpu_say("c2q_adreno6: s4 GMU CM3 started! res=%#x dtcm_ver=%#x\n", init_res, dtcm_ver);
+
+	/* Start HFI queues (a6xx_gmu_hfi_start) before sending HFI messages */
+	g_wr(c->gmu, G_HFI_CTRL_INIT, 1u);
+	uint32_t hfi_st = 0;
+	if (!poll_mask(c->gmu, G_HFI_CTRL_STATUS, 1u, 1u, 20000, &hfi_st)) {
+		c2q_gpu_say("c2q_adreno6: s4 HFI_CTRL_INIT timeout st=%#x info=%#x ao=%#x\n",
+		    hfi_st, g_rd(c->gmu, G_GMU2HOST_INTR_INFO), g_rd(c->gmu, G_AO_HOST_INTERRUPT_STATUS));
+		smmu_dump_fault(c, &c->gmu_sp);
+		return false;
+	}
+	c2q_gpu_say("c2q_adreno6: s4 HFI queues started (st=%#x info=%#x)\n",
+	    hfi_st, g_rd(c->gmu, G_GMU2HOST_INTR_INFO));
 
 	/* 5. HFI v2 start sequence: PERF_TABLE, BW_TABLE, CORE_FW_START, START */
 	if (c->gfx_cnt == 0 || c->cx_cnt == 0 || c->mx_cnt == 0) {
