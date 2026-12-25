@@ -320,8 +320,10 @@ non_pac_emulate(uint32_t insn, struct non_pac_regs *regs, non_pac_read64_fn read
 #include <kern/debug.h>
 #include <kern/misc_protos.h>
 #include <kern/startup.h>
+#include <kern/task.h>
 #include <kern/thread.h>
 #include <mach/vm_types.h>
+#include <os/atomic_private.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <vm/pmap.h>
@@ -340,11 +342,15 @@ extern void _enable_preemption(void);
 
 /*
  * Boot-arg control:
- *   non_pac_emu=0 : disabled
- *   non_pac_emu=1 : emulate + log first 32 sites and power-of-two counts (default)
- *   non_pac_emu=2 : 1-to-1 in-place rewrite on first trap (native speed fast path)
+ *   non_pac_emu=0    : disabled
+ *   non_pac_emu=1    : emulate + log first 32 sites and power-of-two counts (default)
+ *   non_pac_emu=2    : 1-to-1 in-place rewrite on first trap (native speed fast path)
+ *   non_pac_rw_pid=N : defer in-place rewrite until pid >= N (default 16, after
+ *                      cc_fips_test[13] finishes corecrypto __TEXT HMAC integrity check)
  */
 static TUNABLE(uint32_t, g_non_pac_emu_mode, "non_pac_emu", 1);
+static TUNABLE(uint32_t, g_non_pac_rw_pid, "non_pac_rw_pid", 16);
+static uint32_t g_non_pac_rw_armed = 0;
 static uint64_t g_non_pac_emulated_cnt = 0;
 static uint32_t g_non_pac_log_cnt = 0;
 static uint64_t g_non_pac_rewrite_cnt = 0;
@@ -352,6 +358,8 @@ static uint32_t g_non_pac_rewrite_log_cnt = 0;
 static uint32_t g_non_pac_skip_log_cnt = 0;
 
 int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
+extern char *proc_name_address(void *p);
+extern int proc_selfpid(void);
 
 static int
 xnu_non_pac_read64(uint64_t user_addr, uint64_t *out_val, void *ctx __unused)
@@ -491,34 +499,51 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 	pc_untagged = ss->pc & 0x00FFFFFFFFFFFFFFULL;
 
 	if (g_non_pac_emu_mode >= 2 && d.action == NON_PAC_REWRITE) {
-		if (xnu_non_pac_rewrite_safe(d, ss)) {
-			int rw = xnu_non_pac_try_rewrite(pc_untagged, insn, d.replacement);
-			if (rw > 0) {
-				if (rw == 1) {
-					uint64_t n = os_atomic_inc(&g_non_pac_rewrite_cnt, relaxed);
-					uint32_t logged = os_atomic_load(&g_non_pac_rewrite_log_cnt, relaxed);
-					if (logged < 32 || (n & (n - 1)) == 0) {
-						if (logged < 32) {
-							os_atomic_inc(&g_non_pac_rewrite_log_cnt, relaxed);
-						}
-						if (irqs_on) {
-							printf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
-							    (unsigned long long)n, (unsigned long long)pc_untagged,
-							    insn, d.replacement, (int)d.kind);
-						} else {
-							kprintf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
-							    (unsigned long long)n, (unsigned long long)pc_untagged,
-							    insn, d.replacement, (int)d.kind);
-						}
+		uint32_t armed = os_atomic_load(&g_non_pac_rw_armed, acquire);
+		if (!armed) {
+			task_t task = current_task();
+			void *bsd = (task != TASK_NULL) ? get_bsdtask_info(task) : NULL;
+			int pid = bsd ? proc_selfpid() : 0;
+			if (g_non_pac_rw_pid == 0 || pid >= (int)g_non_pac_rw_pid) {
+				if (os_atomic_cmpxchg(&g_non_pac_rw_armed, 0u, 1u, acq_rel)) {
+					if (irqs_on) {
+						printf("non_pac_emu: armed in-place rewrite at %s[%d]\n",
+						    bsd ? proc_name_address(bsd) : "?", pid);
 					}
 				}
-				return 0;
+				armed = 1u;
 			}
-		} else if (os_atomic_load(&g_non_pac_skip_log_cnt, relaxed) < 8) {
-			os_atomic_inc(&g_non_pac_skip_log_cnt, relaxed);
-			if (irqs_on) {
-				printf("non_pac_emu: skip rw (tagged) pc=0x%llx insn=0x%08x kind=%d\n",
-				    (unsigned long long)pc_untagged, insn, (int)d.kind);
+		}
+		if (armed) {
+			if (xnu_non_pac_rewrite_safe(d, ss)) {
+				int rw = xnu_non_pac_try_rewrite(pc_untagged, insn, d.replacement);
+				if (rw > 0) {
+					if (rw == 1) {
+						uint64_t n = os_atomic_inc(&g_non_pac_rewrite_cnt, relaxed);
+						uint32_t logged = os_atomic_load(&g_non_pac_rewrite_log_cnt, relaxed);
+						if (logged < 32 || (n & (n - 1)) == 0) {
+							if (logged < 32) {
+								os_atomic_inc(&g_non_pac_rewrite_log_cnt, relaxed);
+							}
+							if (irqs_on) {
+								printf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
+								    (unsigned long long)n, (unsigned long long)pc_untagged,
+								    insn, d.replacement, (int)d.kind);
+							} else {
+								kprintf("non_pac_emu: rw #%llu pc=0x%llx 0x%08x->0x%08x kind=%d\n",
+								    (unsigned long long)n, (unsigned long long)pc_untagged,
+								    insn, d.replacement, (int)d.kind);
+							}
+						}
+					}
+					return 0;
+				}
+			} else if (os_atomic_load(&g_non_pac_skip_log_cnt, relaxed) < 8) {
+				os_atomic_inc(&g_non_pac_skip_log_cnt, relaxed);
+				if (irqs_on) {
+					printf("non_pac_emu: skip rw (tagged) pc=0x%llx insn=0x%08x kind=%d\n",
+					    (unsigned long long)pc_untagged, insn, (int)d.kind);
+				}
 			}
 		}
 	}
