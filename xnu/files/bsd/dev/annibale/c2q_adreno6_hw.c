@@ -361,8 +361,13 @@ smmu_enable_space(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp, uint64_t pr
 		c2q_gpu_say("c2q_adreno6: s3 cb%u outside mapped SMMU\n", sp->ctx);
 		return false;
 	}
+	uint32_t gpu_coh = 0u;
+	if (sp == &c->gpu_sp) {
+		(void)PE_parse_boot_argn("gpu_coherent", &gpu_coh, sizeof(gpu_coh));
+	}
+	uint32_t shcfg = (sp == &c->gpu_sp && gpu_coh == 1u) ? 0u : C2Q_S2CR_SHCFG_NSH;
 	uint32_t smr = C2Q_SMR_VALID | ((sp->mask & 0x7fffu) << 16) | (sp->stream & 0x7fffu);
-	uint32_t s2cr = C2Q_S2CR_SHCFG_NSH | sp->ctx;
+	uint32_t s2cr = shcfg | sp->ctx;
 	uint64_t root = sp->tables[0].pa | ((uint64_t)sp->ctx << 48);
 
 	g_wr(c->smmu, C2Q_SMMU_S2CR(sp->match), C2Q_S2CR_FAULT | C2Q_S2CR_SHCFG_NSH);

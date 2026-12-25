@@ -13,7 +13,7 @@
 #define C2Q_MAX_FREE_RANGES             2048u
 #define C2Q_FENCE_MASK                  0x07ffffffu /* keep AnnibaleGPUWait stallSlot == 0 */
 #define C2Q_MAX_SUBMIT_IBS              128u
-#define C2Q_PKT_BUF_MAX                 540u
+#define C2Q_PKT_BUF_MAX                 544u
 
 struct c2q_va_range {
 	uint64_t start;
@@ -27,6 +27,8 @@ static struct c2q_a650_ctx *g_c2q;
 static bool g_gpu_on;
 static bool g_gpu_faulted;
 static bool g_fault_logged;
+static bool g_gpu_coherent;
+static bool g_gpu_wfi;
 
 static struct c2q_va_range g_free[C2Q_MAX_FREE_RANGES];
 static uint32_t g_free_cnt;
@@ -154,6 +156,12 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_last_fence = 0;
 	g_retired_fence = 0;
 	g_freq_changes = 1u;
+	uint32_t coh = 0u, wfi = 0u;
+	(void)PE_parse_boot_argn("gpu_coherent", &coh, sizeof(coh));
+	(void)PE_parse_boot_argn("gpu_wfi", &wfi, sizeof(wfi));
+	g_gpu_coherent = (coh == 1u);
+	g_gpu_wfi = (wfi != 0u);
+	c2q_gpu_say("c2q_adreno6: backend config coherent=%u wfi=%u\n", g_gpu_coherent, g_gpu_wfi);
 	__atomic_store_n(&g_fault_logged, false, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_gpu_faulted, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_gpu_on, true, __ATOMIC_RELEASE);
@@ -374,6 +382,10 @@ c2q_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 		return false;
 	}
 	uint64_t attr = read_only ? C2Q_PTE_RO_USER : C2Q_PTE_RW_USER;
+	if (g_gpu_coherent) {
+		/* MAIR0 index 1 (0xff = Write-Back Cacheable); SH=3 (Inner-Shareable) already set. */
+		attr |= (1ULL << 2);
+	}
 	*pte = phys | attr | C2Q_PTE_EXTERNAL;
 	c2q_mark_l2_dirty(address);
 	return true;
@@ -478,6 +490,10 @@ c2q_gpu_submit_slot(int32_t slot __unused, const uint64_t *addresses, const uint
 	}
 	g_submit_pkt[n++] = c2q_pm4_pkt4(0x0885u, 1u); /* CP_SCRATCH_REG(2) */
 	g_submit_pkt[n++] = fence;
+	if (g_gpu_wfi) {
+		g_submit_pkt[n++] = c2q_pm4_pkt7(0x12u, 0u); /* CP_WAIT_MEM_WRITES */
+		g_submit_pkt[n++] = c2q_pm4_pkt7(0x26u, 0u); /* CP_WAIT_FOR_IDLE */
+	}
 	g_submit_pkt[n++] = c2q_pm4_pkt7(0x46u, 4u);   /* CP_EVENT_WRITE(CACHE_FLUSH_TS | IRQ) */
 	g_submit_pkt[n++] = 4u | (1u << 31);
 	g_submit_pkt[n++] = (uint32_t)g_fence_iova;

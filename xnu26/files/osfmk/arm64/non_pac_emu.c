@@ -350,11 +350,19 @@ extern void _enable_preemption(void);
  */
 static TUNABLE(uint32_t, g_non_pac_emu_mode, "non_pac_emu", 1);
 static TUNABLE(uint32_t, g_non_pac_rw_pid, "non_pac_rw_pid", 16);
+/*
+ * non_pac_batch=0 : rewrite 1 instruction per trap
+ * non_pac_batch=1 : after a safe trap, batch-rewrite RET/BR/BLR PAC insns in that 16 KB page
+ * non_pac_batch=2 : also batch-rewrite PACIA/IB/DA/DB (bit 12 == 0, never AUT*)
+ */
+static TUNABLE(uint32_t, g_non_pac_batch, "non_pac_batch", 1);
 static uint32_t g_non_pac_rw_armed = 0;
 static uint64_t g_non_pac_emulated_cnt = 0;
 static uint32_t g_non_pac_log_cnt = 0;
 static uint64_t g_non_pac_rewrite_cnt = 0;
 static uint32_t g_non_pac_rewrite_log_cnt = 0;
+static uint64_t g_non_pac_batch_cnt = 0;
+static uint64_t g_non_pac_batch_pages = 0;
 static uint32_t g_non_pac_skip_log_cnt = 0;
 static uint64_t g_non_pac_race_cnt = 0;
 static uint32_t g_non_pac_race_log_cnt = 0;
@@ -547,6 +555,75 @@ xnu_non_pac_try_rewrite(uint64_t pc_untagged, uint32_t orig_insn, uint32_t new_i
 }
 
 /*
+ * Batch-rewrite safe PAC instructions across the entire 16 KB user code page containing
+ * pc_untagged, eliminating tens of thousands of repeated EL0->EL1 traps per boot.
+ * Skips Mach-O header pages (0xFEEDFACF / 0xBEBAFECE) identically to xnu_non_pac_try_rewrite().
+ */
+static uint32_t
+xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
+{
+	vm_map_t map = current_map();
+	uint32_t count = 0;
+
+	if (map == NULL || batch_mode == 0u) {
+		return 0;
+	}
+	uint64_t page_uva = pc_untagged & ~(uint64_t)PAGE_MASK;
+	disable_preemption();
+	pmap_t pmap = vm_map_pmap(map);
+	if (pmap != NULL) {
+		ppnum_t ppn = pmap_find_phys(pmap, (addr64_t)page_uva);
+		if (ppn != 0) {
+			vm_map_address_t page_kva = phystokv((pmap_paddr_t)((uint64_t)ppn << PAGE_SHIFT));
+			if (page_kva != 0) {
+				uint32_t m_page = *(const uint32_t *)page_kva;
+				uint32_t m_sub = *(const uint32_t *)(page_kva + (pc_untagged & 0x3000ULL));
+				if (m_page == 0xFEEDFACFu || m_page == 0xBEBAFECAu ||
+				    m_sub == 0xFEEDFACFu || m_sub == 0xBEBAFECAu) {
+					enable_preemption();
+					return 0;
+				}
+				volatile uint32_t *slots = (volatile uint32_t *)page_kva;
+				uint32_t words = (uint32_t)(PAGE_SIZE >> 2);
+				for (uint32_t i = 0; i < words; i++) {
+					uint32_t cur = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+					struct non_pac_decoded d2 = non_pac_decode(cur);
+					if (d2.action != NON_PAC_REWRITE) {
+						continue;
+					}
+					bool allow = (d2.kind == NON_PAC_KIND_RET ||
+					    d2.kind == NON_PAC_KIND_BR ||
+					    d2.kind == NON_PAC_KIND_BLR);
+					if (!allow && batch_mode >= 2u &&
+					    d2.kind == NON_PAC_KIND_PAC_DATA1 &&
+					    ((cur >> 12) & 1u) == 0u) {
+						/* PAC* only adds a tag (safe NOP on non-PAC); skip AUT* (bit 12 == 1). */
+						allow = true;
+					}
+					if (!allow) {
+						continue;
+					}
+					__atomic_store_n(&slots[i], d2.replacement, __ATOMIC_RELEASE);
+					uint64_t off = (uint64_t)i << 2;
+					__asm__ volatile (
+						"dc cvau, %0\n"
+						"dsb ish\n"
+						"ic ivau, %1\n"
+						:: "r" (page_kva + off), "r" (page_uva + off)
+						: "memory");
+					count++;
+				}
+				if (count > 0u) {
+					__asm__ volatile ("dsb ish\n\tisb\n" ::: "memory");
+				}
+			}
+		}
+	}
+	enable_preemption();
+	return count;
+}
+
+/*
  * Called from osfmk/arm64/sleh.c handle_uncategorized() on EL0 64-bit
  * synchronous ESR_EC=0x00 traps. Returns 0 if handled, non-zero to fall through.
  */
@@ -625,6 +702,21 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 					if (rw == 1) {
 						uint64_t n = os_atomic_inc(&g_non_pac_rewrite_cnt, relaxed);
 						uint32_t logged = os_atomic_load(&g_non_pac_rewrite_log_cnt, relaxed);
+						if (g_non_pac_batch != 0u &&
+						    (d.kind == NON_PAC_KIND_RET || d.kind == NON_PAC_KIND_BR ||
+						    d.kind == NON_PAC_KIND_BLR ||
+						    (g_non_pac_batch >= 2u && d.kind == NON_PAC_KIND_PAC_DATA1 &&
+						    ((insn >> 12) & 1u) == 0u))) {
+							uint32_t bn = xnu_non_pac_rewrite_page(pc_untagged, g_non_pac_batch);
+							if (bn > 0u) {
+								uint64_t bp = os_atomic_inc(&g_non_pac_batch_pages, relaxed);
+								uint64_t bt = os_atomic_add(&g_non_pac_batch_cnt, (uint64_t)bn, relaxed);
+								if (irqs_on && (bp <= 8u || (bp & (bp - 1u)) == 0u)) {
+									printf("non_pac_emu: page-batch #%llu +%u (total=%llu mode=%u)\n",
+									    (unsigned long long)bp, bn, (unsigned long long)bt, g_non_pac_batch);
+								}
+							}
+						}
 						if (logged < 32 || (n & (n - 1)) == 0) {
 							if (logged < 32) {
 								os_atomic_inc(&g_non_pac_rewrite_log_cnt, relaxed);

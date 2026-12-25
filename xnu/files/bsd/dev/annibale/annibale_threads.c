@@ -537,8 +537,45 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, outbox, CTLTYPE_OPAQUE | CTLFLAG_RW | CTLF
  * process restarted ("restart NAME") without a new image. Empty until written; writing needs root.
  */
 static char annibale_env[4096];
-SYSCTL_STRING(_kern_annibale, OID_AUTO, env, CTLFLAG_RW | CTLFLAG_LOCKED, annibale_env,
-    sizeof(annibale_env), "settings for libannibalemetal, as PROCESS:NAME=VALUE words");
+static bool annibale_env_seeded;
+
+static int
+annibale_env_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char dbg[128];
+
+	if (!annibale_env_seeded) {
+		annibale_env_seeded = true;
+		dbg[0] = '\0';
+		if (annibale_env[0] == '\0' &&
+		    PE_parse_boot_argn("fd_dbg", dbg, sizeof(dbg)) && dbg[0] != '\0') {
+			snprintf(annibale_env, sizeof(annibale_env),
+			    "backboardd:FD_MESA_DEBUG=%s SpringBoard:FD_MESA_DEBUG=%s "
+			    "iconservicesagent:FD_MESA_DEBUG=%s MercuryPosterExtension:FD_MESA_DEBUG=%s "
+			    "cameracaptured:FD_MESA_DEBUG=%s",
+			    dbg, dbg, dbg, dbg, dbg);
+			printf("annibale: env seeded from fd_dbg='%s'\n", dbg);
+		}
+	}
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, annibale_env, strlen(annibale_env) + 1);
+	}
+	if (req->newlen >= sizeof(annibale_env)) {
+		return EINVAL;
+	}
+	char next[4096];
+	int error = SYSCTL_IN(req, next, req->newlen);
+	if (error != 0) {
+		return error;
+	}
+	next[req->newlen] = '\0';
+	strlcpy(annibale_env, next, sizeof(annibale_env));
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, env, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, annibale_env_sysctl, "A", "settings for libannibalemetal, as PROCESS:NAME=VALUE words");
 
 /* kern.annibale.cpus: psci_smp_report(), one line per processor. */
 static int
