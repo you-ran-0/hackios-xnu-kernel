@@ -1,13 +1,14 @@
 /*
  * Adreno 650 (SM8250-AB / kona, c2q) staged bring-up coordinator.
  *
- * Activated ONLY when annibale_platform_is_c2q() and boot-arg adreno6=N (N=1..6):
+ * Activated ONLY when annibale_platform_is_c2q() and boot-arg adreno6=N (N=1..7):
  *   1: strictly read-only hardware & CMD DB survey (gfx.lvl, cx.lvl, mx.lvl, ebi.lvl, BCMs)
  *   2: enable GCC GPU branches + GPUCC CX GDSC & clocks; inspect SMMUv500/GMU/RSCC IDs
  *   3: configure SMMUv500 CB2 (GMU SID 5) and CB0 (GPU SID 0) 39-bit Stage-1 page tables
  *   4: load fw/a650_gmu.bin, wake RSCC, boot GMU CM3, start HFI v2 (PERF/BW/CORE_FW_START/START)
  *   5: OOB_GPU_SET (GX on), HWCG/UBWC/CP_PROTECT, load fw/a650_sqe.fw, CP_ME_INIT, ZAP PAS 13
- *   6: submit RB0 NOP + CP_MEM_WRITE + CACHE_FLUSH_TS self-test & verify zero SMMU faults
+ *   6: submit RB0 NOP + PKT4 + CP_MEM_WRITE + CACHE_FLUSH_TS self-test & verify zero SMMU faults
+ *   7: raise GPU clock vote and register AnnibaleGPU service backed by c2q_adreno6_gpu.c
  */
 #include "c2q_adreno6_private.h"
 #include <kern/thread.h>
@@ -205,6 +206,9 @@ c2q_adreno6_thread(void *parameter __unused, wait_result_t result __unused)
 		goto out;
 	}
 	if (target >= 6u && !c2q_a650_stage6_rb0_test(&g_ctx)) {
+		goto out;
+	}
+	if (target >= 7u && !c2q_a650_stage7_service(&g_ctx)) {
 		goto out;
 	}
 	c2q_gpu_say("c2q_adreno6: ALL requested stages (1..%u) COMPLETED\n", target);

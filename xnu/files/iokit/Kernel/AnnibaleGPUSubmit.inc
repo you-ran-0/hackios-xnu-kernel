@@ -29,7 +29,7 @@ AnnibaleGPUUserClient::submitQueueNew(struct msm_submitqueue * request)
 		IOLockUnlock(gGPULock);
 		return kIOReturnNoMemory;
 	}
-	if (annibale_platform_is_annibale()) {
+	if (annibale_platform_is_annibale() || annibale_platform_is_c2q()) {
 		uint64_t prios = 1;
 		ret = !annibale_gpu_parameter(0x07, &prios) ? kIOReturnNotReady
 		    : (request->flags != 0 || request->prio >= prios) ? kIOReturnBadArgument : kIOReturnSuccess;
@@ -104,7 +104,7 @@ AnnibaleGPUUserClient::submitQueueQuery(struct msm_submitqueue_query * query, ui
 		IOLockUnlock(gGPULock);
 		return kIOReturnBadArgument;
 	}
-	*faults = (query->param == 0 && annibale_platform_is_annibale() && slot >= 0) ?
+	*faults = (query->param == 0 && (annibale_platform_is_annibale() || annibale_platform_is_c2q()) && slot >= 0) ?
 	    annibale_gpu_context_faults(slot) : 0;
 	IOLockUnlock(gGPULock);
 	return query->param == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -130,10 +130,11 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	struct gpu_garbage garbage = {};
 	IOReturn ret = kIOReturnBadArgument;
 	const bool a830 = annibale_platform_is_annibale();
+	const bool c2q = annibale_platform_is_c2q();
 	int32_t slot = -1;
 	bool slotIsolated = false;
 
-	if (a830 && ((request->flags & ~MSM_SUBMIT_NO_IMPLICIT) != MSM_PIPE_3D0 ||
+	if ((a830 || c2q) && ((request->flags & ~MSM_SUBMIT_NO_IMPLICIT) != MSM_PIPE_3D0 ||
 	    request->in_syncobjs || request->out_syncobjs || request->nr_in_syncobjs ||
 	    request->nr_out_syncobjs || request->syncobj_stride)) {
 		return kIOReturnBadArgument;
@@ -208,7 +209,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		}
 		if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3) || (cmds[i].submit_offset & 3) ||
 		    (uint64_t) cmds[i].submit_offset + cmds[i].size > b->size ||
-		    (a830 && (cmds[i].size == 0 || cmds[i].size / 4 > 0xfffff || b->address >= GPU_ADDRESS_END ||
+		    ((a830 || c2q) && (cmds[i].size == 0 || cmds[i].size / 4 > 0xfffff || b->address >= GPU_ADDRESS_END ||
 		    address >= GPU_ADDRESS_END || cmds[i].size > GPU_ADDRESS_END - address))) {
 			IOLog("AnnibaleGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not taken\n",
 			    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);

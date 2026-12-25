@@ -109,6 +109,8 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define C2Q_SMMU_CB_FAR_LO              0x060u
 #define C2Q_SMMU_CB_FAR_HI              0x064u
 #define C2Q_SMMU_CB_FSYNR0              0x068u
+#define C2Q_SMMU_CB_TLBIVA              0x600u
+#define C2Q_SMMU_CB_TLBASID             0x610u
 #define C2Q_SMMU_CB_TLBSYNC             0x7f0u
 #define C2Q_SMMU_CB_TLBSTATUS           0x7f4u
 #define C2Q_SMMU_CB_ATS1PR              0x800u
@@ -126,7 +128,14 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define C2Q_PTE_TABLE                   3ULL
 #define C2Q_PTE_RW_PRIV                 (3ULL | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
 #define C2Q_PTE_RW_USER                 (3ULL | (1ULL << 6) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
+#define C2Q_PTE_RO_USER                 (3ULL | (1ULL << 6) | (1ULL << 7) | (3ULL << 8) | (1ULL << 10) | (1ULL << 11))
 #define C2Q_PTE_XN                      (3ULL << 53)
+#define C2Q_PTE_EXTERNAL                (1ULL << 55)
+
+/* BO refusal codes matching iokit/Kernel/AnnibaleGPU.cpp (GPU_REFUSE_*). */
+#define C2Q_BO_REFUSE_NOT_READY         1u
+#define C2Q_BO_REFUSE_NO_RANGE          2u
+#define C2Q_BO_REFUSE_NO_TABLE          3u
 
 /* sm8250.dtsi stream IDs: GPU SID 0 mask 0x401, GMU SID 5 mask 0x400 */
 #define C2Q_GPU_STREAM                  0u
@@ -209,12 +218,16 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define C2Q_GMU_LOG_VA                  0x60005000u
 #define C2Q_GMU_LOG_SIZE                (16u * 1024u)
 
-/* GPU virtual addresses for Stage 5/6 bring-up */
+/* GPU virtual addresses for Stage 5/6 bring-up & dynamic userland BO window */
 #define C2Q_GPU_SQE_VA                  0x00200000ULL
 #define C2Q_GPU_RB0_VA                  0x00240000ULL
 #define C2Q_GPU_RB0_SIZE                (32u * 1024u)
 #define C2Q_GPU_SCRATCH_VA              0x00260000ULL
 #define C2Q_GPU_RPTR_VA                 0x00261000ULL
+#define C2Q_GPU_SCRATCH_USER_VA         0x00262000ULL
+#define C2Q_GPU_SCRATCH_FENCE_OFF       64u
+#define C2Q_GPU_BO_START                0x01000000ULL
+#define C2Q_GPU_BO_END                  0x100000000ULL
 
 /* A6XX GPU dword offsets relative to 0x03d00000 (verified from Linux v6.14 a6xx.xml) */
 #define A6_REG(dw)                      (4u * (dw))
@@ -245,6 +258,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define A6_CP_APRIV_CNTL                A6_REG(0x0844)
 #define A6_CP_PROTECT_CNTL              A6_REG(0x084f)
 #define A6_CP_PROTECT(n)                A6_REG(0x0850u + (n))
+#define A6_CP_SCRATCH_REG(n)            A6_REG(0x0883u + (n))
 #define A6_CP_ROQ_THRESHOLDS_1          A6_REG(0x08c1)
 #define A6_CP_ROQ_THRESHOLDS_2          A6_REG(0x08c2)
 #define A6_CP_MEM_POOL_SIZE             A6_REG(0x08c3)
@@ -329,7 +343,8 @@ struct c2q_hfi_bw_table {
 
 /* Shared driver context */
 #define C2Q_MAX_LEVELS                  32u
-#define C2Q_MAX_TABLES                  64u
+#define C2Q_MAX_TABLES                  2064u
+#define C2Q_L2_CACHE_SLOTS              2048u
 
 struct c2q_pt_table {
 	vm_offset_t va;
@@ -345,6 +360,7 @@ struct c2q_smmu_space {
 	uint32_t stream;
 	uint32_t mask;
 	struct c2q_pt_table tables[C2Q_MAX_TABLES];
+	struct c2q_pt_table *l2_map[C2Q_L2_CACHE_SLOTS];
 	uint32_t table_count;
 	bool on;
 };
@@ -368,10 +384,35 @@ struct c2q_a650_ctx {
 	uint32_t hfi_seq;
 	uint32_t rb0_wptr;
 	uint32_t smmu_ok;
+	uint32_t gpu_freq_idx;
 	bool gmu_up;
 	bool gx_up;
 	bool oob_held;
+	bool s6_ok;
 };
+
+extern const uint32_t c2q_a650_gpu_hz[8];
+
+static inline uint32_t
+c2q_pm4_parity(uint32_t val)
+{
+	return (0x9669u >> (0xfu & (val ^ (val >> 4) ^ (val >> 8) ^ (val >> 12) ^
+	    (val >> 16) ^ (val >> 20) ^ (val >> 24) ^ (val >> 28)))) & 1u;
+}
+
+static inline uint32_t
+c2q_pm4_pkt4(uint32_t reg_dw, uint32_t cnt)
+{
+	return 0x40000000u | (cnt & 0x7fu) | (c2q_pm4_parity(cnt) << 7) |
+	    ((reg_dw & 0x3ffffu) << 8) | (c2q_pm4_parity(reg_dw) << 27);
+}
+
+static inline uint32_t
+c2q_pm4_pkt7(uint32_t opcode, uint32_t cnt)
+{
+	return 0x70000000u | (cnt & 0x7fffu) | (c2q_pm4_parity(cnt) << 15) |
+	    ((opcode & 0x7fu) << 16) | (c2q_pm4_parity(opcode) << 23);
+}
 
 void c2q_gpu_say(const char *format, ...) __printflike(1, 2);
 void c2q_a650_clean_range(vm_offset_t va, size_t len);
@@ -400,10 +441,53 @@ g_wr64(vm_offset_t base, vm_offset_t off, uint64_t v)
 	g_wr(base, off + 4u, (uint32_t)(v >> 32));
 }
 
+bool c2q_a650_pt_ensure(struct c2q_smmu_space *sp, uint64_t iova);
+uint64_t *c2q_a650_pt_entry(struct c2q_smmu_space *sp, uint64_t iova);
+bool c2q_a650_smmu_cb_sync(struct c2q_a650_ctx *c, uint32_t cb);
+bool c2q_a650_smmu_tlb_inval_range(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp, uint64_t va, uint64_t size);
+void c2q_a650_smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp);
+bool c2q_a650_hfi_set_freq(struct c2q_a650_ctx *c, uint32_t freq_idx, uint32_t bw_idx);
+bool c2q_a650_rb0_push_locked(struct c2q_a650_ctx *c, const uint32_t *words, uint32_t n);
+
 bool c2q_a650_stage2_cx(struct c2q_a650_ctx *c);
 bool c2q_a650_stage3_smmu(struct c2q_a650_ctx *c);
 bool c2q_a650_stage4_gmu(struct c2q_a650_ctx *c);
 bool c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c);
 bool c2q_a650_stage6_rb0_test(struct c2q_a650_ctx *c);
+bool c2q_a650_stage7_service(struct c2q_a650_ctx *c);
+
+/* AnnibaleGPU C ABI backend (c2q_adreno6_gpu.c) */
+bool c2q_gpu_backend_start(struct c2q_a650_ctx *c);
+bool c2q_gpu_ready(void);
+bool c2q_gpu_accepting(void);
+bool c2q_gpu_parameter(uint32_t which, uint64_t *value);
+uint64_t c2q_gpu_address(uint64_t size, uint32_t *refusal);
+void c2q_gpu_address_free(uint64_t address, uint64_t size);
+void c2q_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes,
+    unsigned *most, uint64_t *lost, uint32_t *refused);
+bool c2q_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+bool c2q_gpu_mapped(void);
+bool c2q_gpu_unmap(uint64_t address, uint64_t size);
+void c2q_gpu_to_memory(void *start, uint64_t size);
+int32_t c2q_gpu_context_acquire(uint32_t prio);
+void c2q_gpu_context_release(int32_t slot);
+bool c2q_gpu_context_healthy(int32_t slot);
+uint32_t c2q_gpu_context_faults(int32_t slot);
+uint32_t c2q_gpu_submit_slot(int32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+bool c2q_gpu_done(uint32_t fence);
+uint32_t c2q_gpu_irqs(void);
+void c2q_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
+uint32_t c2q_gpu_retired(void);
+uint32_t c2q_gpu_retired_for(uint32_t fence);
+bool c2q_gpu_progress(uint64_t *sig);
+uint32_t c2q_gpu_last_for(int32_t slot);
+uint32_t c2q_gpu_depth_target(int32_t slot, uint32_t depth);
+void c2q_gpu_speed(uint32_t *mhz, uint32_t *changes);
+void c2q_gpu_busy_total(uint64_t *microseconds);
+void c2q_gpu_speed_idle(void);
+void c2q_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
+void c2q_gpu_report(const char *why);
+bool c2q_gpu_recover(void);
+void c2q_gpu_stop(void);
 
 #endif

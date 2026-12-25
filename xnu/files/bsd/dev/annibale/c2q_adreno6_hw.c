@@ -1,26 +1,23 @@
 /*
- * SM8250-AB (c2q) Adreno 650v3 hardware bring-up stages 2..6.
+ * SM8250-AB (c2q) Adreno 650v3 hardware bring-up stages 2..7.
  *
  * Strictly isolated from bsd/dev/adreno8/ and gated behind boot-arg adreno6=N on c2q.
  * Implements SMMUv500 39-bit Stage-1 page tables, GMU firmware loading & HFI v2 startup,
- * A650 HWCG / CP_PROTECT / UBWC setup, SQE loading, PAS 13 ZAP authentication, and RB0 self-test.
+ * A650 HWCG / CP_PROTECT / UBWC setup, SQE loading, PAS 13 ZAP authentication, RB0 self-test,
+ * and AnnibaleGPU service bring-up.
  */
 #include "c2q_adreno6_private.h"
+#include <pexpert/pexpert.h>
 #include <vm/vm_kern.h>
 
-static inline uint32_t
-pm4_parity(uint32_t val)
-{
-	return (0x9669u >> (0xfu & (val ^ (val >> 4) ^ (val >> 8) ^ (val >> 12) ^
-	    (val >> 16) ^ (val >> 20) ^ (val >> 24) ^ (val >> 28)))) & 1u;
-}
+extern bool AnnibaleGPUStart(void);
 
-static inline uint32_t
-pm4_pkt7(uint32_t opcode, uint32_t cnt)
-{
-	return 0x70000000u | (cnt & 0x7fffu) | (pm4_parity(cnt) << 15) |
-	    ((opcode & 0x7fu) << 16) | (pm4_parity(opcode) << 23);
-}
+const uint32_t c2q_a650_gpu_hz[8] = {
+	0, 305000000u, 400000000u, 441600000u, 490000000u, 525000000u, 587000000u, 670000000u
+};
+
+#define pm4_pkt7 c2q_pm4_pkt7
+#define pm4_pkt4 c2q_pm4_pkt4
 
 static uint32_t
 c2q_dcache_line(void)
@@ -203,6 +200,9 @@ c2q_a650_stage2_cx(struct c2q_a650_ctx *c)
 static struct c2q_pt_table *
 pt_find(struct c2q_smmu_space *sp, uint32_t level, uint32_t idx)
 {
+	if (level == 2u && idx < C2Q_L2_CACHE_SLOTS) {
+		return sp->l2_map[idx];
+	}
 	for (uint32_t i = 0; i < sp->table_count; i++) {
 		if (sp->tables[i].level == level && sp->tables[i].index == idx) {
 			return &sp->tables[i];
@@ -232,15 +232,43 @@ pt_alloc(struct c2q_smmu_space *sp, uint32_t level, uint32_t idx)
 		kmem_free(kernel_map, va, PAGE_SIZE);
 		return NULL;
 	}
+	c2q_a650_clean_range(va, C2Q_SMMU_GRANULE);
 	struct c2q_pt_table *t = &sp->tables[sp->table_count++];
 	t->va = va;
 	t->pa = pa;
 	t->level = level;
 	t->index = idx;
+	if (level == 2u && idx < C2Q_L2_CACHE_SLOTS) {
+		sp->l2_map[idx] = t;
+	}
 	if (above) {
-		((uint64_t *)above->va)[idx & 0x1ffu] = pa | C2Q_PTE_TABLE;
+		uint64_t *slot = &((uint64_t *)above->va)[idx & 0x1ffu];
+		*slot = pa | C2Q_PTE_TABLE;
+		c2q_a650_clean_range((vm_offset_t)slot, sizeof(*slot));
 	}
 	return t;
+}
+
+bool
+c2q_a650_pt_ensure(struct c2q_smmu_space *sp, uint64_t iova)
+{
+	if (iova >= C2Q_SMMU_VA_LIMIT) {
+		return false;
+	}
+	return pt_alloc(sp, 2u, (uint32_t)(iova >> 21)) != NULL;
+}
+
+uint64_t *
+c2q_a650_pt_entry(struct c2q_smmu_space *sp, uint64_t iova)
+{
+	if (iova >= C2Q_SMMU_VA_LIMIT) {
+		return NULL;
+	}
+	struct c2q_pt_table *l2 = pt_find(sp, 2u, (uint32_t)(iova >> 21));
+	if (!l2) {
+		return NULL;
+	}
+	return &((uint64_t *)l2->va)[(iova >> 12) & 0x1ffu];
 }
 
 static bool
@@ -283,13 +311,39 @@ sp_map_buf(struct c2q_smmu_space *sp, struct c2q_gpu_buf *b, uint64_t iova, size
 	return true;
 }
 
-static bool
-smmu_cb_sync(struct c2q_a650_ctx *c, uint32_t cb)
+bool
+c2q_a650_smmu_cb_sync(struct c2q_a650_ctx *c, uint32_t cb)
 {
 	uint32_t base = (c->smmu_pages + cb) * c->smmu_page;
 	g_wr(c->smmu, base + C2Q_SMMU_CB_TLBSYNC, 0);
 	uint32_t st = 0;
 	return poll_mask(c->smmu, base + C2Q_SMMU_CB_TLBSTATUS, 1u, 0u, 50000, &st);
+}
+
+bool
+c2q_a650_smmu_tlb_inval_range(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp, uint64_t va, uint64_t size)
+{
+	if (!c || !sp || !sp->on || size == 0) {
+		return true;
+	}
+	uint32_t cb = (c->smmu_pages + sp->ctx) * c->smmu_page;
+	uint64_t start = va & ~(uint64_t)(C2Q_SMMU_GRANULE - 1u);
+	uint64_t end = (va + size + C2Q_SMMU_GRANULE - 1u) & ~(uint64_t)(C2Q_SMMU_GRANULE - 1u);
+	if ((end - start) / C2Q_SMMU_GRANULE > 64u) {
+		g_wr(c->smmu, cb + C2Q_SMMU_CB_TLBASID, sp->ctx);
+	} else {
+		for (uint64_t addr = start; addr < end; addr += C2Q_SMMU_GRANULE) {
+			uint64_t tlbiva = (((uint64_t)sp->ctx & 0xffULL) << 48) | ((addr >> 12) & 0xfffffffffULL);
+			g_wr64(c->smmu, cb + C2Q_SMMU_CB_TLBIVA, tlbiva);
+		}
+	}
+	return c2q_a650_smmu_cb_sync(c, sp->ctx);
+}
+
+static bool
+smmu_cb_sync(struct c2q_a650_ctx *c, uint32_t cb)
+{
+	return c2q_a650_smmu_cb_sync(c, cb);
 }
 
 static bool
@@ -362,8 +416,8 @@ smmu_enable_space(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp, uint64_t pr
 	return sp->on;
 }
 
-static void
-smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp)
+void
+c2q_a650_smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp)
 {
 	uint32_t base = (c->smmu_pages + sp->ctx) * c->smmu_page;
 	uint32_t fsr = g_rd(c->smmu, base + C2Q_SMMU_CB_FSR);
@@ -374,6 +428,12 @@ smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp)
 		c2q_gpu_say("c2q_adreno6: SMMU FAULT %s cb=%u fsr=%#x far=%#llx fsynr0=%#x sgfsr=%#x\n",
 		    sp->name, sp->ctx, fsr, (unsigned long long)far, fsynr, g_rd(c->smmu, C2Q_SMMU_SGFSR));
 	}
+}
+
+static void
+smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp)
+{
+	c2q_a650_smmu_dump_fault(c, sp);
 }
 
 bool
@@ -408,8 +468,13 @@ c2q_a650_stage3_smmu(struct c2q_a650_ctx *c)
 	/* Pre-allocate GPU Stage 5/6 buffers in CB0 before enabling CB0 */
 	if (!sp_map_buf(&c->gpu_sp, &c->sqe_bo, C2Q_GPU_SQE_VA, 0x10000u, C2Q_PTE_RW_PRIV) ||
 	    !sp_map_buf(&c->gpu_sp, &c->rb0_bo, C2Q_GPU_RB0_VA, C2Q_GPU_RB0_SIZE, C2Q_PTE_RW_PRIV | C2Q_PTE_XN) ||
-	    !sp_map_buf(&c->gpu_sp, &c->scratch_bo, C2Q_GPU_SCRATCH_VA, C2Q_SMMU_GRANULE, C2Q_PTE_RW_USER | C2Q_PTE_XN) ||
+	    !sp_map_buf(&c->gpu_sp, &c->scratch_bo, C2Q_GPU_SCRATCH_VA, C2Q_SMMU_GRANULE, C2Q_PTE_RW_PRIV | C2Q_PTE_XN) ||
 	    !sp_map_buf(&c->gpu_sp, &c->rptr_bo, C2Q_GPU_RPTR_VA, C2Q_SMMU_GRANULE, C2Q_PTE_RW_PRIV | C2Q_PTE_XN)) {
+		return false;
+	}
+	/* Map an RW_USER alias of scratch_bo so Stage 6 verifies both RW_PRIV and RW_USER writes. */
+	if (!sp_map_4k(&c->gpu_sp, C2Q_GPU_SCRATCH_USER_VA, kvtophys(c->scratch_bo.va), C2Q_PTE_RW_USER | C2Q_PTE_XN)) {
+		c2q_gpu_say("c2q_adreno6: s3 scratch RW_USER alias map failed\n");
 		return false;
 	}
 
@@ -724,9 +789,6 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 		    c->gfx_cnt, c->cx_cnt, c->mx_cnt);
 		return false;
 	}
-	static const uint32_t gpu_hz[8] = {
-		0, 305000000u, 400000000u, 441600000u, 490000000u, 525000000u, 587000000u, 670000000u
-	};
 	static const uint32_t gpu_lvl[8] = {
 		0, 64u, 128u, 144u, 192u, 224u, 256u, 320u
 	};
@@ -737,7 +799,7 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 	for (uint32_t i = 0; i < 8u; i++) {
 		perf.gx_votes[i].vote = pick_arc_vote(c->gfx_lvls, c->gfx_cnt, c->mx_lvls, c->mx_cnt, gpu_lvl[i]);
 		perf.gx_votes[i].acd = 0xffffffffu;
-		perf.gx_votes[i].freq = gpu_hz[i] / 1000u;
+		perf.gx_votes[i].freq = c2q_a650_gpu_hz[i] / 1000u;
 	}
 	perf.cx_votes[0].vote = pick_arc_vote(c->cx_lvls, c->cx_cnt, c->mx_lvls, c->mx_cnt, 0u);
 	perf.cx_votes[0].freq = 0u;
@@ -780,8 +842,7 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 	/* a6xx_gmu_set_initial_freq(): vote lowest active GPU OPP (index 1 = 305 MHz) before OOB_GPU_SET */
 	g_wr(c->gmu, G_AO_HOST_INTERRUPT_CLR, 0xffffffffu);
 	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 0xffffffffu);
-	uint32_t perf_vote[4] = { 0, 1u /* blocking ack */, 1u /* 305 MHz */, 0u /* bw=0 */ };
-	if (!hfi_send_msg(c, C2Q_HFI_H2F_MSG_GX_BW_PERF_VOTE, perf_vote, sizeof(perf_vote), "GX_BW_PERF_VOTE")) {
+	if (!c2q_a650_hfi_set_freq(c, 1u, 0u)) {
 		c2q_gpu_say("c2q_adreno6: s4 warning: GX_BW_PERF_VOTE failed, continuing to inspect\n");
 	}
 	c2q_gpu_say("c2q_adreno6: s4 post-vote gx=%#x sptp=%#x rpmh_ps=%#x ao=%#x raw=%#x\n",
@@ -791,6 +852,22 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 
 	c->gmu_up = true;
 	c2q_gpu_say("c2q_adreno6: s4 PASS (GMU+HFI online)\n");
+	return true;
+}
+
+bool
+c2q_a650_hfi_set_freq(struct c2q_a650_ctx *c, uint32_t freq_idx, uint32_t bw_idx)
+{
+	if (freq_idx < 1u) {
+		freq_idx = 1u;
+	} else if (freq_idx > 7u) {
+		freq_idx = 7u;
+	}
+	uint32_t perf_vote[4] = { 0, 1u /* blocking ack */, freq_idx, bw_idx };
+	if (!hfi_send_msg(c, C2Q_HFI_H2F_MSG_GX_BW_PERF_VOTE, perf_vote, sizeof(perf_vote), "GX_BW_PERF_VOTE")) {
+		return false;
+	}
+	c->gpu_freq_idx = freq_idx;
 	return true;
 }
 
@@ -872,7 +949,8 @@ c2q_rb0_wait_idle(struct c2q_a650_ctx *c, uint32_t timeout_us)
 	for (;;) {
 		uint32_t rptr = g_rd(c->kgsl, A6_CP_RB_RPTR);
 		uint32_t st = g_rd(c->kgsl, A6_RBBM_STATUS);
-		if (rptr == c->rb0_wptr && !(st & (1u << 31))) {
+		/* A6XX RBBM_STATUS bit 23 = GPU_BUSY_IGN_AHB (bit 31 is reserved/0 on A650). */
+		if (rptr == c->rb0_wptr && !(st & (1u << 23))) {
 			return true;
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -887,17 +965,48 @@ c2q_rb0_wait_idle(struct c2q_a650_ctx *c, uint32_t timeout_us)
 	}
 }
 
-static void
-c2q_rb0_push(struct c2q_a650_ctx *c, const uint32_t *words, uint32_t n)
+bool
+c2q_a650_rb0_push_locked(struct c2q_a650_ctx *c, const uint32_t *words, uint32_t n)
 {
 	uint32_t *rb = (uint32_t *)c->rb0_bo.va;
-	uint32_t mask = (C2Q_GPU_RB0_SIZE >> 2) - 1u;
+	uint32_t total = C2Q_GPU_RB0_SIZE >> 2;
+	uint32_t mask = total - 1u;
+	if (!rb || n == 0 || n + 16u >= total) {
+		return false;
+	}
+	uint64_t t0 = mach_absolute_time(), ns = 0;
+	for (;;) {
+		uint32_t rptr = g_rd(c->kgsl, A6_CP_RB_RPTR) & mask;
+		uint32_t avail = (rptr - c->rb0_wptr - 1u) & mask;
+		if (avail >= n + 16u) {
+			break;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		if (ns >= 50ULL * 1000000ULL) {
+			return false;
+		}
+		c2q_a650_udelay(100);
+	}
+	uint32_t start = c->rb0_wptr;
 	for (uint32_t i = 0; i < n; i++) {
 		rb[c->rb0_wptr] = words[i];
 		c->rb0_wptr = (c->rb0_wptr + 1u) & mask;
 	}
-	c2q_a650_clean_range(c->rb0_bo.va, C2Q_GPU_RB0_SIZE);
+	if (start + n <= total) {
+		c2q_a650_clean_range((vm_offset_t)(rb + start), (size_t)n * 4u);
+	} else {
+		uint32_t first = total - start;
+		c2q_a650_clean_range((vm_offset_t)(rb + start), (size_t)first * 4u);
+		c2q_a650_clean_range((vm_offset_t)rb, (size_t)(n - first) * 4u);
+	}
 	g_wr(c->kgsl, A6_CP_RB_WPTR, c->rb0_wptr);
+	return true;
+}
+
+static void
+c2q_rb0_push(struct c2q_a650_ctx *c, const uint32_t *words, uint32_t n)
+{
+	(void)c2q_a650_rb0_push_locked(c, words, n);
 }
 
 static bool
@@ -1112,39 +1221,110 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 	return true;
 }
 
-/* ---- Stage 6: RB0 NOP + CP_MEM_WRITE + CACHE_FLUSH_TS self-test ---- */
+/* ---- Stage 6: RB0 NOP + PKT4 + CP_MEM_WRITE (PRIV & USER) + CACHE_FLUSH_TS self-test ---- */
 bool
 c2q_a650_stage6_rb0_test(struct c2q_a650_ctx *c)
 {
 	volatile uint32_t *scr = (volatile uint32_t *)c->scratch_bo.va;
 	scr[0] = 0xdeadbeefu;
 	scr[1] = 0x00000000u;
+	scr[2] = 0xbad00002u;
 	c2q_a650_clean_range(c->scratch_bo.va, 64u);
+	g_wr(c->kgsl, A6_CP_SCRATCH_REG(2), 0xaaaaaaaau);
+	g_wr(c->kgsl, A6_RBBM_INT_CLEAR_CMD, 0xffffffffu);
 
-	uint64_t s0 = c->scratch_bo.iova;
-	uint64_t s1 = c->scratch_bo.iova + 4ULL;
+	uint64_t s0 = C2Q_GPU_SCRATCH_VA;
+	uint64_t s1 = C2Q_GPU_SCRATCH_VA + 4ULL;
+	uint64_t su = C2Q_GPU_SCRATCH_USER_VA + 8ULL;
 	const uint32_t test_pkt[] = {
-		pm4_pkt7(0x10u, 1u), 0u,                                     /* CP_NOP */
-		pm4_pkt7(0x3du, 3u), (uint32_t)s0, (uint32_t)(s0 >> 32), 0xc2065001u, /* CP_MEM_WRITE */
-		pm4_pkt7(0x12u, 0u),                                         /* CP_WAIT_MEM_WRITES */
-		pm4_pkt7(0x46u, 4u), 4u, (uint32_t)s1, (uint32_t)(s1 >> 32), 0x11223344u, /* CACHE_FLUSH_TS */
+		pm4_pkt7(0x10u, 1u), 0u,                                              /* CP_NOP */
+		pm4_pkt4(0x0885u, 1u), 0x11223344u,                                   /* CP_SCRATCH_REG(2) */
+		pm4_pkt7(0x3du, 3u), (uint32_t)s0, (uint32_t)(s0 >> 32), 0xc2065001u, /* CP_MEM_WRITE (RW_PRIV) */
+		pm4_pkt7(0x3du, 3u), (uint32_t)su, (uint32_t)(su >> 32), 0xc2065002u, /* CP_MEM_WRITE (RW_USER) */
+		pm4_pkt7(0x12u, 0u),                                                  /* CP_WAIT_MEM_WRITES */
+		pm4_pkt7(0x26u, 0u),                                                  /* CP_WAIT_FOR_IDLE */
+		pm4_pkt7(0x46u, 4u), 4u | (1u << 31), (uint32_t)s1, (uint32_t)(s1 >> 32), 0x11223344u, /* CACHE_FLUSH_TS | IRQ */
 	};
-	c2q_rb0_push(c, test_pkt, (uint32_t)(sizeof(test_pkt) / 4u));
-	if (!c2q_rb0_wait_idle(c, 50000)) {
+	if (!c2q_a650_rb0_push_locked(c, test_pkt, (uint32_t)(sizeof(test_pkt) / 4u))) {
+		c2q_gpu_say("c2q_adreno6: s6 RB0 push failed\n");
 		return false;
 	}
-	c2q_a650_inval_range(c->scratch_bo.va, 64u);
+	bool idle_ok = c2q_rb0_wait_idle(c, 50000);
+	uint32_t magic = 0, magic_u = 0, fence = 0;
+	uint64_t t0 = mach_absolute_time(), ns = 0;
+	for (;;) {
+		c2q_a650_inval_range(c->scratch_bo.va, 64u);
+		magic = scr[0];
+		fence = scr[1];
+		magic_u = scr[2];
+		if (magic == 0xc2065001u && magic_u == 0xc2065002u && fence == 0x11223344u) {
+			break;
+		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		if (ns >= 50ULL * 1000000ULL) {
+			break;
+		}
+		c2q_a650_udelay(100);
+	}
 	c2q_a650_inval_range(c->rptr_bo.va, 64u);
-	uint32_t magic = scr[0], fence = scr[1];
+	uint32_t cp_scr2 = g_rd(c->kgsl, A6_CP_SCRATCH_REG(2));
 	uint32_t rptr_hw = g_rd(c->kgsl, A6_CP_RB_RPTR);
 	uint32_t rptr_mem = *(volatile uint32_t *)c->rptr_bo.va;
+	uint32_t rbbm = g_rd(c->kgsl, A6_RBBM_STATUS);
+	uint32_t rbbm3 = g_rd(c->kgsl, A6_RBBM_STATUS3);
+	uint32_t int0 = g_rd(c->kgsl, A6_RBBM_INT_0_STATUS);
+	uint32_t cp_int = g_rd(c->kgsl, A6_CP_INTERRUPT_STATUS);
+	uint32_t hw_fault = g_rd(c->kgsl, A6_CP_HW_FAULT);
+	uint32_t prot = g_rd(c->kgsl, A6_CP_PROTECT_STATUS);
+	uint32_t uche_pf = g_rd(c->kgsl, A6_UCHE_CLIENT_PF);
 	uint32_t cb0_fsr = g_rd(c->smmu, (c->smmu_pages + C2Q_GPU_CTX) * c->smmu_page + C2Q_SMMU_CB_FSR);
 	uint32_t cb2_fsr = g_rd(c->smmu, (c->smmu_pages + C2Q_GMU_CTX) * c->smmu_page + C2Q_SMMU_CB_FSR);
 	uint32_t sgfsr = g_rd(c->smmu, C2Q_SMMU_SGFSR);
-	bool ok = (magic == 0xc2065001u && fence == 0x11223344u && rptr_hw == c->rb0_wptr &&
+	uint64_t scr_pa = kvtophys(c->scratch_bo.va);
+	bool ok = (idle_ok && magic == 0xc2065001u && magic_u == 0xc2065002u && fence == 0x11223344u &&
+	    cp_scr2 == 0x11223344u && rptr_hw == c->rb0_wptr &&
 	    (cb0_fsr & C2Q_FSR_ALL) == 0u && (cb2_fsr & C2Q_FSR_ALL) == 0u && sgfsr == 0u);
-	c2q_gpu_say("c2q_adreno6: s6 magic=%#x fence=%#x rptr=%u/%u(shd=%u) fsr=(cb0=%#x cb2=%#x g=%#x) %s\n",
-	    magic, fence, rptr_hw, c->rb0_wptr, rptr_mem, cb0_fsr, cb2_fsr, sgfsr,
+	c->s6_ok = ok;
+	c2q_gpu_say("c2q_adreno6: s6 magic=%#x user=%#x fence=%#x scr2=%#x pa=%#llx rptr=%u/%u(shd=%u) idle=%u\n",
+	    magic, magic_u, fence, cp_scr2, (unsigned long long)scr_pa, rptr_hw, c->rb0_wptr, rptr_mem, idle_ok);
+	c2q_gpu_say("c2q_adreno6: s6 rbbm=%#x rbbm3=%#x int0=%#x cp_int=%#x hwf=%#x prot=%#x uche=%#x fsr=(cb0=%#x cb2=%#x g=%#x) %s\n",
+	    rbbm, rbbm3, int0, cp_int, hw_fault, prot, uche_pf, cb0_fsr, cb2_fsr, sgfsr,
 	    ok ? "PASS" : "FAIL");
+	if (!ok) {
+		smmu_dump_fault(c, &c->gpu_sp);
+	}
 	return ok;
+}
+
+/* ---- Stage 7: Raise GPU clock vote and register AnnibaleGPU service ---- */
+bool
+c2q_a650_stage7_service(struct c2q_a650_ctx *c)
+{
+	if (!c->s6_ok || !c->gx_up || !c->smmu_ok) {
+		c2q_gpu_say("c2q_adreno6: s7 refused (s6_ok=%u gx_up=%u smmu_ok=%u)\n",
+		    c->s6_ok, c->gx_up, c->smmu_ok);
+		return false;
+	}
+	uint32_t hz_idx = 7u; /* 670 MHz stock SM8250-AB peak */
+	(void)PE_parse_boot_argn("gpu_hz_idx", &hz_idx, sizeof(hz_idx));
+	if (hz_idx < 1u) hz_idx = 1u;
+	if (hz_idx > 7u) hz_idx = 7u;
+	if (c2q_a650_hfi_set_freq(c, hz_idx, 0u)) {
+		c2q_gpu_say("c2q_adreno6: s7 GPU freq voted idx=%u (%u MHz)\n",
+		    hz_idx, c2q_a650_gpu_hz[hz_idx] / 1000000u);
+	} else {
+		c2q_gpu_say("c2q_adreno6: s7 warning: freq idx=%u vote failed, keeping %u MHz\n",
+		    hz_idx, c2q_a650_gpu_hz[c->gpu_freq_idx] / 1000000u);
+	}
+	if (!c2q_gpu_backend_start(c)) {
+		c2q_gpu_say("c2q_adreno6: s7 backend start failed\n");
+		return false;
+	}
+	if (!AnnibaleGPUStart()) {
+		c2q_gpu_say("c2q_adreno6: s7 AnnibaleGPUStart failed\n");
+		c2q_gpu_stop();
+		return false;
+	}
+	c2q_gpu_say("c2q_adreno6: s7 PASS (AnnibaleGPU registered on Adreno 650v3 RB0)\n");
+	return true;
 }

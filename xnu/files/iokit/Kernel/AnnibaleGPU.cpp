@@ -54,6 +54,7 @@ extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" {
 /* bsd/dev/annibale_adreno.c ("the GPU kept on"; declared in bsd/sys/annibale_input.h, which is not seen from here) */
 bool annibale_platform_is_annibale(void);
+bool annibale_platform_is_c2q(void);
 bool annibale_gpu_ready(void);
 bool annibale_gpu_accepting(void);              /* annibale_gpu_ready() without its health check: safe with no lock held */
 bool annibale_gpu_parameter(uint32_t which, uint64_t * value);

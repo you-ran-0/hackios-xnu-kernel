@@ -8,6 +8,7 @@
 #include "../adreno8/adreno8_hwsched_private.h"
 #include "../adreno8/adreno8_gpu_private.h"
 #include "../adreno8/adreno8_zap_private.h"
+#include "c2q_adreno6_private.h"
 #include <sys/annibale_input.h>
 #ifdef KERNEL
 #include <sys/proc.h>
@@ -48,6 +49,9 @@ adreno8_step_service(void)
 bool
 annibale_gpu_ready(void)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_ready();
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_ready();
 }
 
@@ -55,12 +59,18 @@ annibale_gpu_ready(void)
 bool
 annibale_gpu_accepting(void)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_accepting();
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_enabled();
 }
 
 bool
 annibale_gpu_parameter(uint32_t which, uint64_t *value)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_parameter(which, value);
+	}
 	if (!annibale_platform_is_annibale() || !value || !adreno8_bo_ready()) {
 		return false;
 	}
@@ -85,6 +95,9 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 annibale_gpu_address(uint64_t size, uint32_t *refusal)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_address(size, refusal);
+	}
 	if (!annibale_platform_is_annibale()) {
 		*refusal = ADRENO8_BO_REFUSE_NOT_READY;
 		return 0;
@@ -95,6 +108,10 @@ annibale_gpu_address(uint64_t size, uint32_t *refusal)
 void
 annibale_gpu_address_free(uint64_t address, uint64_t size)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_address_free(address, size);
+		return;
+	}
 	if (annibale_platform_is_annibale()) {
 		(void)adreno8_bo_release(address, size);
 	}
@@ -104,6 +121,10 @@ void
 annibale_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *holes,
     unsigned *most, uint64_t *lost, uint32_t *refused)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_space(used, live, largest, holes, most, lost, refused);
+		return;
+	}
 	*used = *largest = *lost = 0;
 	*live = *holes = *most = *refused = 0;
 }
@@ -111,24 +132,37 @@ annibale_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *
 bool
 annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_map(address, phys, read_only);
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_map(address, phys, read_only);
 }
 
 bool
 annibale_gpu_mapped(void)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_mapped();
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_commit();
 }
 
 bool
 annibale_gpu_unmap(uint64_t address, uint64_t size)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_unmap(address, size);
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_unmap(address, size);
 }
 
 void
 annibale_gpu_to_memory(void *start, uint64_t size)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_to_memory(start, size);
+		return;
+	}
 	if (annibale_platform_is_annibale()) {
 		adreno8_to_memory((vm_offset_t)start, size);
 	}
@@ -156,6 +190,9 @@ annibale_gpu_caller_slot(void)
 int32_t
 annibale_gpu_context_acquire(uint32_t prio)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_context_acquire(prio);
+	}
 	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
 		return -1;
 	}
@@ -168,6 +205,10 @@ annibale_gpu_context_acquire(uint32_t prio)
 void
 annibale_gpu_context_release(int32_t slot)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_context_release(slot);
+		return;
+	}
 	if (slot < 0 || !annibale_platform_is_annibale()) {
 		return;
 	}
@@ -177,6 +218,9 @@ annibale_gpu_context_release(int32_t slot)
 bool
 annibale_gpu_context_healthy(int32_t slot)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_context_healthy(slot);
+	}
 	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
 		return false;
 	}
@@ -189,6 +233,9 @@ annibale_gpu_context_healthy(int32_t slot)
 uint32_t
 annibale_gpu_context_faults(int32_t slot)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_context_faults(slot);
+	}
 	if (slot < 0 || !annibale_platform_is_annibale()) {
 		return 0u;
 	}
@@ -198,6 +245,9 @@ annibale_gpu_context_faults(int32_t slot)
 uint32_t
 annibale_gpu_submit_slot(int32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_submit_slot(slot, addresses, words, count);
+	}
 	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
 		return 0;
 	}
@@ -218,19 +268,27 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
 bool
 annibale_gpu_done(uint32_t fence)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_done(fence);
+	}
 	return annibale_platform_is_annibale() && adreno8_bo_ready() && adreno8_context_done(fence);
 }
 
 uint32_t
 annibale_gpu_irqs(void)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_irqs();
+	}
 	return annibale_platform_is_annibale() ? adreno8_hfi_irq_count() : 0;
 }
 
 void
 annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 {
-	if (annibale_platform_is_annibale()) {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_pause(seen, poll_us, longest_us);
+	} else if (annibale_platform_is_annibale()) {
 		adreno8_hfi_irq_pause(seen, poll_us, longest_us);
 	} else {
 		delay_for_interval(poll_us, NSEC_PER_USEC);
@@ -240,24 +298,36 @@ annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 uint32_t
 annibale_gpu_retired(void)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_retired();
+	}
 	return annibale_platform_is_annibale() ? adreno8_context_retired() : 0;
 }
 
 uint32_t
 annibale_gpu_retired_for(uint32_t fence)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_retired_for(fence);
+	}
 	return annibale_platform_is_annibale() ? adreno8_context_retired_for(fence) : 0;
 }
 
 bool
 annibale_gpu_progress(uint64_t *sig)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_progress(sig);
+	}
 	return annibale_platform_is_annibale() && sig != NULL && adreno8_gpu_cp_progress(sig);
 }
 
 uint32_t
 annibale_gpu_last_for(int32_t slot)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_last_for(slot);
+	}
 	if (!annibale_platform_is_annibale()) {
 		return 0;
 	}
@@ -277,6 +347,9 @@ annibale_gpu_last(void)
 uint32_t
 annibale_gpu_depth_target(int32_t slot, uint32_t depth)
 {
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_depth_target(slot, depth);
+	}
 	if (!annibale_platform_is_annibale() || !depth) {
 		return 0;
 	}
@@ -291,6 +364,10 @@ annibale_gpu_depth_target(int32_t slot, uint32_t depth)
 void
 annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_speed(mhz, changes);
+		return;
+	}
 	*mhz = *changes = 0;
 	if (annibale_platform_is_annibale()) {
 		adreno8_speed_state(mhz, changes);
@@ -300,6 +377,10 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 void
 annibale_gpu_busy_total(uint64_t *microseconds)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_busy_total(microseconds);
+		return;
+	}
 	uint64_t total = annibale_platform_is_annibale() ?
 	    __atomic_load_n(&adreno8_retired_total, __ATOMIC_RELAXED) : 0;
 	*microseconds = total * 10 / 192;
@@ -308,6 +389,10 @@ annibale_gpu_busy_total(uint64_t *microseconds)
 void
 annibale_gpu_speed_idle(void)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_speed_idle();
+		return;
+	}
 	if (annibale_platform_is_annibale() && adreno8_bo_ready()) {
 		adreno8_speed_idle_tick();
 	}
@@ -316,6 +401,10 @@ annibale_gpu_speed_idle(void)
 void
 annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_worked(microseconds, submissions, by);
+		return;
+	}
 	if (!annibale_platform_is_annibale()) {
 		*microseconds = 0;
 		*submissions = 0;
@@ -330,6 +419,10 @@ annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7
 void
 annibale_gpu_report(const char *why)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_report(why);
+		return;
+	}
 	if (!annibale_platform_is_annibale()) {
 		return;
 	}
@@ -355,6 +448,9 @@ annibale_gpu_recover(void)
 {
 	static bool recover_busy, recover_terminal;
 
+	if (annibale_platform_is_c2q()) {
+		return c2q_gpu_recover();
+	}
 	if (!annibale_platform_is_annibale()) {
 		return false;
 	}
@@ -393,6 +489,10 @@ annibale_gpu_recover(void)
 void
 annibale_gpu_stop(void)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_gpu_stop();
+		return;
+	}
 	if (!annibale_platform_is_annibale()) {
 		return;
 	}
