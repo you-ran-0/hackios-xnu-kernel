@@ -574,11 +574,47 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 	g_wr(c->gmu, G_FAL_INTF, 1u);
 	g_wr(c->gmu, G_GENERAL_7, 1u);
 
-	/* 2. Wake GPU RSCC */
+	/* 2. Initialize RSCC + PDC (a6xx_gmu_rpmh_init, pdc_in_aop=true on A650) */
+	c->pdc = ml_io_map(C2Q_PDC_PHYS, C2Q_PDC_SIZE);
+	if (!c->pdc) {
+		c2q_gpu_say("c2q_adreno6: s4 cannot map PDC %#lx\n", C2Q_PDC_PHYS);
+		return false;
+	}
+	g_wr(c->rscc, RSCC_RSC_STATUS0_DRV0, 1u << 24);
+	g_wr(c->rscc, RSCC_PDC_SLAVE_ID_DRV0, 1u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_DATA, 0u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_ADDR, 0u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_DATA + 8u, 0u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_ADDR + 8u, 0u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_DATA + 16u, 0x80000000u);
+	g_wr(c->rscc, RSCC_HIDDEN_TCS_CMD0_ADDR + 16u, 0u);
+	g_wr(c->rscc, RSCC_OVERRIDE_START_ADDR, 0u);
+	g_wr(c->rscc, RSCC_PDC_SEQ_START_ADDR, 0x4520u);
+	g_wr(c->rscc, RSCC_PDC_MATCH_VALUE_LO, 0x4510u);
+	g_wr(c->rscc, RSCC_PDC_MATCH_VALUE_HI, 0x4514u);
+	static const uint32_t rscc_ucode[5] = {
+		0xeaaae5a0u, 0xe1a1ebabu, 0xa2e0a581u, 0xecac82e2u, 0x0020edadu,
+	};
+	for (uint32_t i = 0; i < 5u; i++) {
+		g_wr(c->rscc, RSCC_SEQ_MEM_0_DRV0 + 4u * i, rscc_ucode[i]);
+	}
+	g_wr(c->pdc, PDC_GPU_SEQ_START_ADDR, 0u);
+	g_wr(c->pdc, PDC_GPU_ENABLE_PDC, 0x80000001u);
+
+	/* a6xx_rpmh_stop() after programming PDC/RSCC, then a6xx_rpmh_start() */
+	g_wr(c->gmu, G_RSCC_CONTROL_REQ, 1u);
+	uint32_t st0 = 0;
+	bool stop_ok = poll_mask(c->rscc, RSCC_RSC_STATUS0_DRV0, 1u << 16, 1u << 16, 10000, &st0);
+	g_wr(c->gmu, G_RSCC_CONTROL_REQ, 0u);
+	c2q_gpu_say("c2q_adreno6: s4 rpmh_init stop=%s st0=%#x ack=%#x\n",
+	    stop_ok ? "OK" : "TIMEOUT", st0, g_rd(c->gmu, G_RSCC_CONTROL_ACK));
+
+	/* 3. Wake GPU RSCC */
 	g_wr(c->gmu, G_RSCC_CONTROL_REQ, 2u);
 	uint32_t ack = 0, busy = 0;
 	if (!poll_mask(c->gmu, G_RSCC_CONTROL_ACK, 2u, 2u, 20000, &ack)) {
-		c2q_gpu_say("c2q_adreno6: s4 RSCC ACK timeout %#x\n", ack);
+		c2q_gpu_say("c2q_adreno6: s4 RSCC ACK timeout ack=%#x st0=%#x busy=%#x\n",
+		    ack, g_rd(c->rscc, RSCC_RSC_STATUS0_DRV0), g_rd(c->rscc, RSCC_SEQ_BUSY_DRV0));
 		return false;
 	}
 	if (!poll_mask(c->rscc, RSCC_SEQ_BUSY_DRV0, 0xffffffffu, 0u, 20000, &busy)) {
@@ -635,11 +671,13 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 	g_wr(c->gmu, G_HFI_SFR_ADDR, C2Q_A650_GMU_CHIP_ID);
 	g_wr(c->gmu, G_PWR_COL_CP_MSG, (uint32_t)c->gmu_log.iova | ((C2Q_GMU_LOG_SIZE / 4096u) - 1u));
 
-	/* a6xx_gmu_power_config (active mode, IFPC disabled during initial bring-up) */
+	/* a6xx_gmu_power_config (active mode, IFPC disabled during bring-up) + RPMH_CTRL */
 	g_wr(c->gmu, G_SYS_BUS_CONFIG, 1u);
 	g_wr(c->gmu, G_ICACHE_CONFIG, 1u);
 	g_wr(c->gmu, G_DCACHE_CONFIG, 1u);
 	g_wr(c->gmu, G_PWR_COL_INTER_FRAME_CTRL, 0x9c40400u);
+	uint32_t rpmh_en = (1u << 0) | (1u << 4) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+	g_wr(c->gmu, G_RPMH_CTRL, g_rd(c->gmu, G_RPMH_CTRL) | rpmh_en);
 
 	/* Release CM3 reset & poll init result */
 	uint32_t dtcm_ver = g_rd(c->gmu, G_CM3_DTCM_START + 4u * 0xff8u);

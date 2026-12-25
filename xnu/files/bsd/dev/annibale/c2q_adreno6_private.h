@@ -39,6 +39,8 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define C2Q_SMMU_SIZE                   0x00010000UL
 #define C2Q_RSCC_PHYS                   0x03de0000UL
 #define C2Q_RSCC_SIZE                   0x00010000UL
+#define C2Q_PDC_PHYS                    0x0b290000UL
+#define C2Q_PDC_SIZE                    0x00010000UL
 #define C2Q_GMU_PHYS                    0x03d6a000UL
 #define C2Q_GMU_SIZE                    0x00030000UL
 #define C2Q_KGSL_PHYS                   0x03d00000UL
@@ -153,6 +155,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define G_POWER_COUNTER_SELECT_0        GMU_REG(0x5041)
 #define G_PWR_COL_INTER_FRAME_CTRL      GMU_REG(0x50c0)
 #define G_SPTPRAC_PWR_CLK_STATUS        GMU_REG(0x50d0)
+#define G_RPMH_CTRL                     GMU_REG(0x50e8)
 #define G_RPMH_POWER_STATE              GMU_REG(0x50ec)
 #define G_FAL_INTF                      GMU_REG(0x50f0)
 #define G_FALNEXT_INTF                  GMU_REG(0x50f1)
@@ -180,8 +183,20 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define G_AHB_FENCE_RANGE_0             GMU_REG(0x9311)
 
 /* RSCC dword offsets relative to 0x03de0000 */
-#define RSCC_RSC_STATUS0_DRV0           (4u * 0x004u)
-#define RSCC_SEQ_BUSY_DRV0              (4u * 0x101u)
+#define RSCC_RSC_STATUS0_DRV0           (4u * 0x0004u)
+#define RSCC_PDC_SEQ_START_ADDR         (4u * 0x0008u)
+#define RSCC_PDC_MATCH_VALUE_LO         (4u * 0x0009u)
+#define RSCC_PDC_MATCH_VALUE_HI         (4u * 0x000au)
+#define RSCC_PDC_SLAVE_ID_DRV0          (4u * 0x000bu)
+#define RSCC_HIDDEN_TCS_CMD0_ADDR       (4u * 0x000du)
+#define RSCC_HIDDEN_TCS_CMD0_DATA       (4u * 0x000eu)
+#define RSCC_OVERRIDE_START_ADDR        (4u * 0x0100u)
+#define RSCC_SEQ_BUSY_DRV0              (4u * 0x0101u)
+#define RSCC_SEQ_MEM_0_DRV0             (4u * 0x0180u)
+
+/* PDC dword offsets relative to 0x0b290000 (verified from Linux v6.14 a6xx.xml) */
+#define PDC_GPU_ENABLE_PDC              (4u * 0x1140u)
+#define PDC_GPU_SEQ_START_ADDR          (4u * 0x1148u)
 
 /* GMU virtual addresses (aligned with Linux a6xx_gmu.c) */
 #define C2Q_GMU_ICACHE_VA               0x00004000u
@@ -338,7 +353,7 @@ struct c2q_gpu_buf {
 };
 
 struct c2q_a650_ctx {
-	vm_offset_t gcc, gpucc, rsc_drv2, smmu, rscc, gmu, kgsl;
+	vm_offset_t gcc, gpucc, rsc_drv2, smmu, rscc, pdc, gmu, kgsl;
 	uint32_t smmu_page, smmu_pages, smmu_ctxs, smmu_matches;
 
 	uint16_t gfx_lvls[C2Q_MAX_LEVELS], cx_lvls[C2Q_MAX_LEVELS], mx_lvls[C2Q_MAX_LEVELS];
