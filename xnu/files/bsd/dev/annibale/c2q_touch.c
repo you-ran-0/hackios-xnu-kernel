@@ -79,7 +79,8 @@ extern bool disable_kprintf_output;
 #define SEC_TS_MAX_FINGERS              10u
 #define SEC_TS_MAX_COORD                4095u
 
-#define C2Q_TOUCH_DEFAULT_POLL_US       4000u   /* 250 Hz when panel is on */
+#define C2Q_TOUCH_DEFAULT_POLL_US       4000u   /* 250 Hz idle when panel is on */
+#define C2Q_TOUCH_ACTIVE_POLL_US        2000u   /* 500 Hz while touching or within 100 ms */
 #define C2Q_TOUCH_FALLBACK_US           20000u  /* 50 Hz fallback if IRQ stays high */
 #define C2Q_TOUCH_PANEL_OFF_MS          30u
 
@@ -88,6 +89,23 @@ static vm_offset_t tlmm_south;
 static bool c2q_panel_off;
 static uint32_t c2q_touch_flip;         /* bit 0: mirror X, bit 1: mirror Y */
 static uint32_t c2q_touch_lat;
+static uint64_t c2q_ticks_per_us;
+
+static inline void
+c2q_udelay(uint32_t us)
+{
+	if (c2q_ticks_per_us == 0ULL) {
+		nanoseconds_to_absolutetime(1000ULL, &c2q_ticks_per_us);
+		if (c2q_ticks_per_us == 0ULL) {
+			c2q_ticks_per_us = 19ULL; /* SM8250 19.2 MHz fallback */
+		}
+	}
+	uint64_t start = mach_absolute_time();
+	uint64_t delta = (uint64_t)us * c2q_ticks_per_us;
+	while ((mach_absolute_time() - start) < delta) {
+		__asm__ volatile ("yield");
+	}
+}
 
 static void c2q_touch_say(const char *format, ...) __printflike(1, 2);
 
@@ -179,10 +197,10 @@ c2q_i2c_scl_high(vm_offset_t base, uint32_t scl_pin)
 	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, false, false);
 	for (uint32_t i = 0; i < 500u; i++) {
 		if (c2q_tlmm_get_in(base, scl_pin)) {
-			delay_for_interval(2u, NSEC_PER_USEC);
+			c2q_udelay(2u);
 			return true;
 		}
-		delay_for_interval(1u, NSEC_PER_USEC);
+		c2q_udelay(1u);
 	}
 	return c2q_tlmm_get_in(base, scl_pin);
 }
@@ -191,17 +209,17 @@ static void
 c2q_i2c_scl_low(vm_offset_t base, uint32_t scl_pin)
 {
 	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, true, false);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 }
 
 static void
 c2q_i2c_stop(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 {
 	c2q_i2c_sda(base, sda_pin, false);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 	(void)c2q_i2c_scl_high(base, scl_pin);
 	c2q_i2c_sda(base, sda_pin, true);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 }
 
 static void
@@ -214,7 +232,7 @@ c2q_i2c_bus_recover(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 	}
 	for (uint32_t i = 0; i < 9u; i++) {
 		c2q_i2c_scl_low(base, scl_pin);
-		delay_for_interval(3u, NSEC_PER_USEC);
+		c2q_udelay(3u);
 		(void)c2q_i2c_scl_high(base, scl_pin);
 		if (c2q_tlmm_get_in(base, sda_pin)) {
 			break;
@@ -231,7 +249,7 @@ c2q_i2c_start(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 		return false;
 	}
 	c2q_i2c_sda(base, sda_pin, false);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 	c2q_i2c_scl_low(base, scl_pin);
 	return true;
 }
@@ -241,7 +259,7 @@ c2q_i2c_tx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, uint8_t b)
 {
 	for (int bit = 7; bit >= 0; bit--) {
 		c2q_i2c_sda(base, sda_pin, ((b >> bit) & 1u) != 0);
-		delay_for_interval(2u, NSEC_PER_USEC);
+		c2q_udelay(2u);
 		if (!c2q_i2c_scl_high(base, scl_pin)) {
 			c2q_i2c_scl_low(base, scl_pin);
 			return false;
@@ -249,7 +267,7 @@ c2q_i2c_tx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, uint8_t b)
 		c2q_i2c_scl_low(base, scl_pin);
 	}
 	c2q_i2c_sda(base, sda_pin, true);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 	if (!c2q_i2c_scl_high(base, scl_pin)) {
 		c2q_i2c_scl_low(base, scl_pin);
 		return false;
@@ -266,7 +284,7 @@ c2q_i2c_rx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, bool send_
 
 	c2q_i2c_sda(base, sda_pin, true);
 	for (int bit = 7; bit >= 0; bit--) {
-		delay_for_interval(2u, NSEC_PER_USEC);
+		c2q_udelay(2u);
 		if (!c2q_i2c_scl_high(base, scl_pin)) {
 			c2q_i2c_scl_low(base, scl_pin);
 			c2q_i2c_sda(base, sda_pin, true);
@@ -278,7 +296,7 @@ c2q_i2c_rx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, bool send_
 		c2q_i2c_scl_low(base, scl_pin);
 	}
 	c2q_i2c_sda(base, sda_pin, !send_ack);
-	delay_for_interval(2u, NSEC_PER_USEC);
+	c2q_udelay(2u);
 	bool ok = c2q_i2c_scl_high(base, scl_pin);
 	c2q_i2c_scl_low(base, scl_pin);
 	c2q_i2c_sda(base, sda_pin, true);
@@ -555,7 +573,8 @@ c2q_touch_thread(void *parameter __unused, wait_result_t result __unused)
 	uint32_t poll_us = C2Q_TOUCH_DEFAULT_POLL_US;
 	uint8_t dev_id[5] = { 0 }, boot_st = 0, func[2] = { 0 };
 	bool ack = false, ever_irq = false;
-	uint64_t last_poll_us, last_status_us, reads = 0, read_us_total = 0;
+	uint64_t last_poll_us, last_status_us, last_active_us = 0, reads = 0, read_us_total = 0;
+	nanoseconds_to_absolutetime(1000ULL, &c2q_ticks_per_us);
 
 	(void)PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
 	if (poll_us < 1000u) {
@@ -645,6 +664,9 @@ c2q_touch_thread(void *parameter __unused, wait_result_t result __unused)
 			c2q_poll_events();
 			uint64_t done = c2q_micros_now();
 			last_poll_us = done;
+			if (irq_low || c2q_any_finger_down()) {
+				last_active_us = done;
+			}
 			reads++;
 			read_us_total += (done - looked);
 			if (c2q_touch_lat != 0u && irq_low) {
@@ -669,7 +691,9 @@ c2q_touch_thread(void *parameter __unused, wait_result_t result __unused)
 			}
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			delay_for_interval(poll_us, NSEC_PER_USEC);
+			uint32_t sleep_us = (c2q_any_finger_down() || (last_active_us != 0ULL && looked - last_active_us < 100000ULL))
+			    ? C2Q_TOUCH_ACTIVE_POLL_US : poll_us;
+			delay_for_interval(sleep_us, NSEC_PER_USEC);
 		}
 	}
 }

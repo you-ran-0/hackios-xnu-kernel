@@ -360,8 +360,15 @@ static uint64_t g_non_pac_race_cnt = 0;
 static uint32_t g_non_pac_race_log_cnt = 0;
 
 int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
+bool non_pac_rw_is_armed(void);
 extern char *proc_name_address(void *p);
 extern int proc_selfpid(void);
+
+bool
+non_pac_rw_is_armed(void)
+{
+	return g_non_pac_emu_mode >= 2u && os_atomic_load(&g_non_pac_rw_armed, acquire) != 0u;
+}
 
 static bool
 non_pac_is_rewrite_target(uint32_t insn)

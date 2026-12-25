@@ -1,0 +1,54 @@
+diff --git a/bsd/kern/ubc_subr.c b/bsd/kern/ubc_subr.c
+index 79bf0cb..4551465 100644
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -96,6 +96,13 @@ extern void Debugger(const char *message);
+ #include <kern/assert.h>
+ #endif /* DIAGNOSTIC */
+ 
++#if __has_include(<pexpert/arm64/board_config.h>)
++#include <pexpert/arm64/board_config.h>
++#endif
++#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
++extern bool non_pac_rw_is_armed(void);
++#endif
++
+ static int ubc_info_init_internal(struct vnode *vp, int withfsize, off_t filesize);
+ static int ubc_umcallback(vnode_t, void *);
+ static int ubc_msync_internal(vnode_t, off_t, off_t, off_t *, int, int *);
+@@ -6022,6 +6029,19 @@ cs_validate_range(
+ 	}
+ #endif
+ 
++#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
++	/*
++	 * After non_pac_emu=2 begins rewriting PAC instructions in place,
++	 * modified code pages no longer match their original CodeDirectory
++	 * hashes. Skip hash validation once armed so exec() does not strip
++	 * CS_VALID / CS_PLATFORM_BINARY on re-exec of large binaries.
++	 */
++	if (non_pac_rw_is_armed()) {
++		*tainted = 0;
++		return TRUE;
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	code_signing_config_t cs_config = 0;
+ 
+@@ -6097,6 +6117,15 @@ cs_validate_page(
+ 	}
+ #endif
+ 
++#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
++	if (non_pac_rw_is_armed()) {
++		*validated_p = VMP_CS_ALL_TRUE;
++		*tainted_p = VMP_CS_ALL_FALSE;
++		*nx_p = VMP_CS_ALL_FALSE;
++		return;
++	}
++#endif
++
+ #if DEVELOPMENT || DEBUG
+ 	code_signing_config_t cs_config = 0;
+ 

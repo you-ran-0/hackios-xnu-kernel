@@ -99,3 +99,4 @@
 97-osfmk%arm64%sptm%arm_init_sptm.c.patch
 98-bsd%kern%kern_sysctl.c.patch
 99-osfmk%arm64%sleh.c-non-pac.patch
+99a-bsd%kern%ubc_subr.c-non-pac.patch
