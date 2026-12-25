@@ -1158,10 +1158,16 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 	g_wr(c->gmu, G_POWER_COUNTER_SELECT_0, (g_rd(c->gmu, G_POWER_COUNTER_SELECT_0) & ~0xffu) | (1u << 5));
 	g_wr(c->gmu, G_POWER_COUNTER_ENABLE, 1u);
 
+	const size_t nprot = sizeof(a650_protect) / sizeof(a650_protect[0]);
 	g_wr(c->kgsl, A6_CP_PROTECT_CNTL, (1u << 3) | (1u << 1) | 1u);
-	for (size_t i = 0; i < sizeof(a650_protect) / sizeof(a650_protect[0]); i++) {
+	for (size_t i = 0; i < nprot - 1u; i++) {
 		g_wr(c->kgsl, A6_CP_PROTECT((uint32_t)i), a650_protect[i]);
 	}
+	for (size_t i = nprot - 1u; i < 47u; i++) {
+		g_wr(c->kgsl, A6_CP_PROTECT((uint32_t)i), 0u);
+	}
+	/* Linux a6xx_set_cp_protect(): LAST_SPAN_INF_RANGE targets slot count_max - 1 (47 on A650). */
+	g_wr(c->kgsl, A6_CP_PROTECT(47u), a650_protect[nprot - 1u]);
 	g_wr(c->kgsl, A6_CP_APRIV_CNTL, (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1));
 	g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
 
