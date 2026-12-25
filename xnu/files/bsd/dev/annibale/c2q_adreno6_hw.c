@@ -143,9 +143,14 @@ c2q_a650_stage2_cx(struct c2q_a650_ctx *c)
 	c2q_gpu_say("c2q_adreno6: s2 gmu_rcgr cmd=%#x cfg=%#x gpll0=%#x\n",
 	    rcgr_cmd, rcgr_cfg, g_rd(c->gcc, GCC_GPLL0_MODE));
 	if ((rcgr_cfg & 0x700u) == 0u) {
-		/* Select parent 2 (GPLL0_OUT_MAIN_DIV / 200 MHz -> hid_div=5 -> 300/1.5=200MHz, safe check) */
-		c2q_gpu_say("c2q_adreno6: s2 keeping bootloader gmu_rcgr cfg=%#x (parent=%u)\n",
-		    rcgr_cfg, (rcgr_cfg >> 8) & 7u);
+		/* gpucc-sm8250.c: P_GPLL0_OUT_MAIN_DIV (src_sel=6) / 1.5 (hid_div=2) = 200 MHz. */
+		uint32_t new_cfg = (rcgr_cfg & ~0x71fu) | (6u << 8) | 2u;
+		g_wr(c->gpucc, GPUCC_GMU_RCGR + 4u, new_cfg);
+		g_wr(c->gpucc, GPUCC_GMU_RCGR, rcgr_cmd | RCG_UPDATE);
+		uint32_t cmd_rb = 0;
+		bool rcgr_ok = poll_mask(c->gpucc, GPUCC_GMU_RCGR, RCG_UPDATE, 0u, 10000, &cmd_rb);
+		c2q_gpu_say("c2q_adreno6: s2 gmu_rcgr 200MHz cfg=%#x->%#x cmd=%#x (%s)\n",
+		    rcgr_cfg, g_rd(c->gpucc, GPUCC_GMU_RCGR + 4u), cmd_rb, rcgr_ok ? "OK" : "TIMEOUT");
 	}
 	if (!enable_cbcr(c->gpucc, GPUCC_CX_GMU_CBCR, "gpu_cx_gmu", true)) {
 		return false;
@@ -352,7 +357,8 @@ smmu_enable_space(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp, uint64_t pr
 	c2q_gpu_say("c2q_adreno6: s3 %s cb=%u match=%u sid=%#x mask=%#x tables=%u root=%#llx s2cr=%#x fsr=%#x\n",
 	    sp->name, sp->ctx, sp->match, sp->stream, sp->mask, sp->table_count,
 	    (unsigned long long)sp->tables[0].pa, s2cr_rb, fsr);
-	sp->on = (fsr == 0);
+	/* Bits [10:9] are read-only FORMAT (2 = AArch64); mask with C2Q_FSR_ALL for fault bits only. */
+	sp->on = ((fsr & C2Q_FSR_ALL) == 0u);
 	return sp->on;
 }
 
@@ -364,7 +370,7 @@ smmu_dump_fault(struct c2q_a650_ctx *c, struct c2q_smmu_space *sp)
 	uint64_t far = (uint64_t)g_rd(c->smmu, base + C2Q_SMMU_CB_FAR_LO) |
 	    ((uint64_t)g_rd(c->smmu, base + C2Q_SMMU_CB_FAR_HI) << 32);
 	uint32_t fsynr = g_rd(c->smmu, base + C2Q_SMMU_CB_FSYNR0);
-	if (fsr) {
+	if (fsr & C2Q_FSR_ALL) {
 		c2q_gpu_say("c2q_adreno6: SMMU FAULT %s cb=%u fsr=%#x far=%#llx fsynr0=%#x sgfsr=%#x\n",
 		    sp->name, sp->ctx, fsr, (unsigned long long)far, fsynr, g_rd(c->smmu, C2Q_SMMU_SGFSR));
 	}
@@ -1044,7 +1050,7 @@ c2q_a650_stage6_rb0_test(struct c2q_a650_ctx *c)
 	uint32_t cb2_fsr = g_rd(c->smmu, (c->smmu_pages + C2Q_GMU_CTX) * c->smmu_page + C2Q_SMMU_CB_FSR);
 	uint32_t sgfsr = g_rd(c->smmu, C2Q_SMMU_SGFSR);
 	bool ok = (magic == 0xc2065001u && fence == 0x11223344u && rptr_hw == c->rb0_wptr &&
-	    cb0_fsr == 0u && cb2_fsr == 0u && sgfsr == 0u);
+	    (cb0_fsr & C2Q_FSR_ALL) == 0u && (cb2_fsr & C2Q_FSR_ALL) == 0u && sgfsr == 0u);
 	c2q_gpu_say("c2q_adreno6: s6 magic=%#x fence=%#x rptr=%u/%u(shd=%u) fsr=(cb0=%#x cb2=%#x g=%#x) %s\n",
 	    magic, fence, rptr_hw, c->rb0_wptr, rptr_mem, cb0_fsr, cb2_fsr, sgfsr,
 	    ok ? "PASS" : "FAIL");
