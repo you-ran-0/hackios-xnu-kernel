@@ -143,8 +143,10 @@ latency_lines(void)
  * panic "Device tree pointer outside of device tree region").
  */
 static int8_t is_annibale = -1;
+static int8_t is_c2q = -1;
 
 static bool platform_is_annibale(void);
+static bool platform_is_c2q(void);
 
 bool
 annibale_platform_is_annibale(void)
@@ -153,6 +155,15 @@ annibale_platform_is_annibale(void)
 		is_annibale = platform_is_annibale();
 	}
 	return is_annibale;
+}
+
+bool
+annibale_platform_is_c2q(void)
+{
+	if (is_c2q < 0) {
+		is_c2q = platform_is_c2q();
+	}
+	return is_c2q;
 }
 
 /* annibale's GIC distributor is at 0x16000000 and its redistributors at 0x16080000
@@ -174,6 +185,25 @@ platform_is_annibale(void)
 
 	return pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x200000 &&
 	    reg[0] == 0x15C00000 && reg[2] == 0x15C80000;
+}
+
+/* c2q (Note 20 Ultra, SM8250): GIC dist 0x17A00000, redist 0x17A60000 (span 0x100000)
+ * relative to io_base 0x00400000 -> reg {0x17600000, 0x10000, 0x17660000, 0x100000}. */
+static bool
+platform_is_c2q(void)
+{
+	DTEntry entry;
+	const void *property;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+	    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) {
+		return false;
+	}
+	const uint64_t *reg = property;
+
+	return pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x100000 &&
+	    reg[0] == 0x17600000 && reg[2] == 0x17660000;
 }
 
 static LCK_GRP_DECLARE(touch_lck_grp, "annibale-touch");
@@ -325,7 +355,11 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	lck_mtx_unlock(&touch_lock);
 	wakeup(&touch_queue);
-	annibale_cpufreq_touch();
+	if (annibale_platform_is_c2q()) {
+		c2q_cpufreq_touch();
+	} else {
+		annibale_cpufreq_touch();
+	}
 }
 
 void
@@ -418,12 +452,17 @@ annibale_input_init(void)
 	int major = cdevsw_add(-1, &touch_cdevsw);
 
 	(void)annibale_platform_is_annibale();
+	(void)annibale_platform_is_c2q();
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-touch") == NULL) {
 		printf("annibale-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_annibale()) {
 		annibale_cpufreq_init();
+	} else if (annibale_platform_is_c2q()) {
+		c2q_cpufreq_init();
+		c2q_touch_init();
+		c2q_buttons_init();
 	}
 	annibale_virtio_input_init();
 	annibale_goodix_init();

@@ -586,6 +586,10 @@ static bool goodix_panel_off;
 void
 annibale_touch_display_power(bool on)
 {
+	if (annibale_platform_is_c2q()) {
+		c2q_touch_display_power(on);
+		return;
+	}
 	__atomic_store_n(&goodix_panel_off, !on, __ATOMIC_RELEASE);
 	if (on) {
 		thread_wakeup((event_t)&goodix_panel_off);

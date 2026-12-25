@@ -1045,6 +1045,12 @@ static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
 void
 annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2])
 {
+#ifdef KERNEL
+	if (annibale_platform_is_c2q()) {
+		c2q_cpufreq_stats(mhz, tenths);
+		return;
+	}
+#endif
 	for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 		const __typeof__(perf_domain[0]) *pd = &perf_domain[d];
 

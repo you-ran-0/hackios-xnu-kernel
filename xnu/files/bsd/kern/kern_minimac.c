@@ -48,6 +48,10 @@
 #if __has_include(<vm/vm_map_xnu.h>)
 #include <vm/vm_map_xnu.h>                     /* xnu-12377: vm_map_copy_overwrite() */
 #endif
+#include <pexpert/pexpert.h>
+#if __has_include(<pexpert/arm64/board_config.h>)
+#include <pexpert/arm64/board_config.h>
+#endif
 #include <security/mac_framework.h>
 #include <security/mac_policy.h>
 
@@ -136,8 +140,27 @@ miniamfi_mark_entitlements_usable(proc_t p)
 		return;
 	}
 	proc_lock(p);
-	if ((proc_getcsflags(p) & CS_ENTITLEMENTS_VALIDATED) != 0) {
+	uint32_t csf = proc_getcsflags(p);
+	if ((csf & CS_ENTITLEMENTS_VALIDATED) != 0) {
 		proc_csflags_set(p, CS_DEBUGGED);
+#if defined(ANNIBALE_ARM64E_USERLAND) && !defined(HAS_APPLE_PAC)
+		/*
+		 * Under non_pac_emu=2 in-place instruction rewriting, large system
+		 * binaries whose Mach-O load commands span past page 0 lose CS_VALID
+		 * during parse_machfile() on re-exec even though MiniAMFI validated
+		 * their signature and marked them CS_PLATFORM_BINARY. Restore CS_VALID
+		 * so launchd does not panic with "unexpected exec of non-platform binary".
+		 */
+		if ((csf & CS_PLATFORM_BINARY) != 0 && (csf & CS_VALID) == 0) {
+			static uint32_t cs_valid_restored;
+			proc_csflags_set(p, CS_VALID);
+			if (cs_valid_restored < 16u) {
+				cs_valid_restored++;
+				printf("miniamfi: restored CS_VALID for platform binary pid=%d csf=%#x\n",
+				    proc_pid(p), csf);
+			}
+		}
+#endif
 	}
 	proc_unlock(p);
 }

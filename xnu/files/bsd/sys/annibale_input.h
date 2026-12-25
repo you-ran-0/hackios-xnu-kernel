@@ -55,9 +55,16 @@ void annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 
 /* The loader's GIC description of annibale, whose EPSS and RPMh blocks an annibale driver does drive. */
 bool annibale_platform_is_annibale(void);
+bool annibale_platform_is_c2q(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+void c2q_touch_init(void);               /* boot-arg touchscreen=1 on c2q: Samsung S6SY79A touch screen */
+void c2q_touch_display_power(bool on);
+void c2q_buttons_init(void);             /* boot-arg buttons=1 on c2q: SM8250 SPMI v5 power/volume keys */
+void c2q_cpufreq_init(void);             /* boot-arg cpufreq=1|2|3 on c2q: SM8250 EPSS + TSENS governor */
+void c2q_cpufreq_touch(void);
+void c2q_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]);
 void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
