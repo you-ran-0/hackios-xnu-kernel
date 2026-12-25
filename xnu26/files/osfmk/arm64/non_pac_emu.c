@@ -356,10 +356,68 @@ static uint32_t g_non_pac_log_cnt = 0;
 static uint64_t g_non_pac_rewrite_cnt = 0;
 static uint32_t g_non_pac_rewrite_log_cnt = 0;
 static uint32_t g_non_pac_skip_log_cnt = 0;
+static uint64_t g_non_pac_race_cnt = 0;
+static uint32_t g_non_pac_race_log_cnt = 0;
 
 int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
 extern char *proc_name_address(void *p);
 extern int proc_selfpid(void);
+
+static bool
+non_pac_is_rewrite_target(uint32_t insn)
+{
+	if (insn == A64_NOP || insn == A64_RET_X30) {
+		return true;
+	}
+	if ((insn & 0xFFFFFC1Fu) == A64_BR_BASE ||
+	    (insn & 0xFFFFFC1Fu) == A64_BLR_BASE) {
+		return true;
+	}
+	if ((insn & 0xFFC00000u) == A64_LDR_UOFF64 ||
+	    (insn & 0xFFE00C00u) == A64_LDUR_64 ||
+	    (insn & 0xFFE00C00u) == A64_LDR_PRE_64) {
+		return true;
+	}
+	return false;
+}
+
+static void
+xnu_non_pac_sync_icache(uint64_t pc_untagged)
+{
+	vm_map_t map = current_map();
+
+	if (map != NULL) {
+		disable_preemption();
+		pmap_t pmap = vm_map_pmap(map);
+		if (pmap != NULL) {
+			ppnum_t ppn = pmap_find_phys(pmap, (addr64_t)pc_untagged);
+			if (ppn != 0) {
+				uint64_t pa = ((uint64_t)ppn << PAGE_SHIFT) | (pc_untagged & PAGE_MASK);
+				vm_map_address_t kva = phystokv((pmap_paddr_t)pa);
+				if (kva != 0) {
+					__asm__ volatile (
+						"dc cvau, %0\n"
+						"dsb ish\n"
+						"ic ivau, %1\n"
+						"dsb ish\n"
+						"isb\n"
+						:: "r" (kva), "r" (pc_untagged)
+						: "memory");
+					enable_preemption();
+					return;
+				}
+			}
+		}
+		enable_preemption();
+	}
+	__asm__ volatile (
+		"dsb ish\n"
+		"ic ivau, %0\n"
+		"dsb ish\n"
+		"isb\n"
+		:: "r" (pc_untagged)
+		: "memory");
+}
 
 static int
 xnu_non_pac_read64(uint64_t user_addr, uint64_t *out_val, void *ctx __unused)
@@ -439,6 +497,19 @@ xnu_non_pac_try_rewrite(uint64_t pc_untagged, uint32_t orig_insn, uint32_t new_i
 			uint64_t pa = ((uint64_t)ppn << PAGE_SHIFT) | (pc_untagged & PAGE_MASK);
 			vm_map_address_t kva = phystokv((pmap_paddr_t)pa);
 			if (kva != 0) {
+				/*
+				 * Never modify page 0 of a Mach-O image (MH_MAGIC_64 / FAT_CIGAM):
+				 * exec_mach_imgact() re-validates offset 0 (cs_validate_page) on every
+				 * re-exec of cached binaries (e.g. xpcproxy, cfprefsd) and strips
+				 * CS_VALID if the initial page in UBC was modified.
+				 */
+				uint32_t m_page = *(const uint32_t *)(kva & ~(uint64_t)PAGE_MASK);
+				uint32_t m_sub = *(const uint32_t *)(kva & ~0xFFFULL);
+				if (m_page == 0xFEEDFACFu || m_page == 0xBEBAFECAu ||
+				    m_sub == 0xFEEDFACFu || m_sub == 0xBEBAFECAu) {
+					enable_preemption();
+					return 0;
+				}
 				volatile uint32_t *slot = (volatile uint32_t *)kva;
 				uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
 				if (cur == orig_insn) {
@@ -490,13 +561,39 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 		return 1;
 	}
 
-	d = non_pac_decode(insn);
-	if (d.action == NON_PAC_UNHANDLED) {
-		return 1;
-	}
-
 	irqs_on = SPSR_INTERRUPTS_ENABLED(get_saved_state_cpsr(state)) ? 1 : 0;
 	pc_untagged = ss->pc & 0x00FFFFFFFFFFFFFFULL;
+
+	d = non_pac_decode(insn);
+	if (d.action == NON_PAC_UNHANDLED) {
+		/*
+		 * SMP rewrite race: another core rewrote this PAC instruction in-place
+		 * after this core trapped on the old encoding in its I-cache, so copyin()
+		 * in sleh.c read the already-rewritten valid ARM64 instruction (NOP, RET,
+		 * BR, BLR, or LDR). Sync D->I cache for this core and retry at ss->pc.
+		 */
+		if (g_non_pac_emu_mode >= 2 &&
+		    os_atomic_load(&g_non_pac_rw_armed, acquire) &&
+		    non_pac_is_rewrite_target(insn)) {
+			xnu_non_pac_sync_icache(pc_untagged);
+			uint64_t rn = os_atomic_inc(&g_non_pac_race_cnt, relaxed);
+			uint32_t rlog = os_atomic_load(&g_non_pac_race_log_cnt, relaxed);
+			if (rlog < 8 || (rn & (rn - 1)) == 0) {
+				if (rlog < 8) {
+					os_atomic_inc(&g_non_pac_race_log_cnt, relaxed);
+				}
+				if (irqs_on) {
+					printf("non_pac_emu: race-retry #%llu pc=0x%llx insn=0x%08x\n",
+					    (unsigned long long)rn, (unsigned long long)pc_untagged, insn);
+				} else {
+					kprintf("non_pac_emu: race-retry #%llu pc=0x%llx insn=0x%08x\n",
+					    (unsigned long long)rn, (unsigned long long)pc_untagged, insn);
+				}
+			}
+			return 0;
+		}
+		return 1;
+	}
 
 	if (g_non_pac_emu_mode >= 2 && d.action == NON_PAC_REWRITE) {
 		uint32_t armed = os_atomic_load(&g_non_pac_rw_armed, acquire);
