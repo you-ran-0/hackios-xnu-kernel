@@ -327,8 +327,10 @@ non_pac_emulate(uint32_t insn, struct non_pac_regs *regs, non_pac_read64_fn read
 #include <vm/pmap.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_map.h>
+#if __has_include(<vm/vm_map_xnu.h>)
+#include <vm/vm_map_xnu.h>
+#endif
 
-extern vm_offset_t phystokv(uint64_t pa);
 #ifndef disable_preemption
 extern void _disable_preemption(void);
 extern void _enable_preemption(void);
@@ -427,7 +429,7 @@ xnu_non_pac_try_rewrite(uint64_t pc_untagged, uint32_t orig_insn, uint32_t new_i
 		ppnum_t ppn = pmap_find_phys(pmap, (addr64_t)pc_untagged);
 		if (ppn != 0) {
 			uint64_t pa = ((uint64_t)ppn << PAGE_SHIFT) | (pc_untagged & PAGE_MASK);
-			vm_offset_t kva = phystokv(pa);
+			vm_map_address_t kva = phystokv((pmap_paddr_t)pa);
 			if (kva != 0) {
 				volatile uint32_t *slot = (volatile uint32_t *)kva;
 				uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
