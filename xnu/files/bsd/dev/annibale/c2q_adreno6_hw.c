@@ -777,6 +777,18 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 		return false;
 	}
 
+	/* a6xx_gmu_set_initial_freq(): vote lowest active GPU OPP (index 1 = 305 MHz) before OOB_GPU_SET */
+	g_wr(c->gmu, G_AO_HOST_INTERRUPT_CLR, 0xffffffffu);
+	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 0xffffffffu);
+	uint32_t perf_vote[4] = { 0, 1u /* blocking ack */, 1u /* 305 MHz */, 0u /* bw=0 */ };
+	if (!hfi_send_msg(c, C2Q_HFI_H2F_MSG_GX_BW_PERF_VOTE, perf_vote, sizeof(perf_vote), "GX_BW_PERF_VOTE")) {
+		c2q_gpu_say("c2q_adreno6: s4 warning: GX_BW_PERF_VOTE failed, continuing to inspect\n");
+	}
+	c2q_gpu_say("c2q_adreno6: s4 post-vote gx=%#x sptp=%#x rpmh_ps=%#x ao=%#x raw=%#x\n",
+	    g_rd(c->gpucc, GPUCC_GX_GDSCR), g_rd(c->gmu, G_SPTPRAC_PWR_CLK_STATUS),
+	    g_rd(c->gmu, G_RPMH_POWER_STATE), g_rd(c->gmu, G_AO_HOST_INTERRUPT_STATUS),
+	    g_rd(c->gmu, G_HOST2GMU_INTR_RAW_INFO));
+
 	c->gmu_up = true;
 	c2q_gpu_say("c2q_adreno6: s4 PASS (GMU+HFI online)\n");
 	return true;
@@ -936,14 +948,30 @@ c2q_zap_auth(struct c2q_a650_ctx *c __unused)
 bool
 c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 {
-	/* 1. Request OOB_GPU_SET (A650 non-legacy: set=bit30, ack=bit31) */
+	/* 1. Request OOB_GPU_SET (A650 non-legacy: set=bit30, ack=bit31; clear stale bits first) */
+	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 0xffffffffu);
 	g_wr(c->gmu, G_HOST2GMU_INTR_SET, 1u << 30);
 	uint32_t info = 0;
-	if (!poll_mask(c->gmu, G_GMU2HOST_INTR_INFO, 1u << 31, 1u << 31, 20000, &info)) {
-		c2q_gpu_say("c2q_adreno6: s5 OOB_GPU_SET timeout info=%#x\n", info);
-		return false;
+	if (!poll_mask(c->gmu, G_GMU2HOST_INTR_INFO, 1u << 31, 1u << 31, 100000, &info)) {
+		c2q_gpu_say("c2q_adreno6: s5 OOB_GPU_SET(30->31) timeout info=%#x ao=%#x sptp=%#x gx=%#x rpmh_ps=%#x raw=%#x\n",
+		    info, g_rd(c->gmu, G_AO_HOST_INTERRUPT_STATUS), g_rd(c->gmu, G_SPTPRAC_PWR_CLK_STATUS),
+		    g_rd(c->gpucc, GPUCC_GX_GDSCR), g_rd(c->gmu, G_RPMH_POWER_STATE),
+		    g_rd(c->gmu, G_HOST2GMU_INTR_RAW_INFO));
+		/* Fallback check: probe legacy bit pair (16->24) only for diagnosis */
+		g_wr(c->gmu, G_HOST2GMU_INTR_CLR, 1u << 30);
+		g_wr(c->gmu, G_HOST2GMU_INTR_SET, 1u << 16);
+		uint32_t info2 = 0;
+		bool leg_ok = poll_mask(c->gmu, G_GMU2HOST_INTR_INFO, 1u << 24, 1u << 24, 50000, &info2);
+		c2q_gpu_say("c2q_adreno6: s5 OOB_GPU_SET(16->24) %s info=%#x sptp=%#x gx=%#x\n",
+		    leg_ok ? "ACKED" : "timeout", info2, g_rd(c->gmu, G_SPTPRAC_PWR_CLK_STATUS),
+		    g_rd(c->gpucc, GPUCC_GX_GDSCR));
+		if (!leg_ok) {
+			return false;
+		}
+		g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 1u << 24);
+	} else {
+		g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 1u << 31);
 	}
-	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 1u << 31);
 	c->oob_held = true;
 	uint32_t gx = g_rd(c->gpucc, GPUCC_GX_GDSCR);
 	c2q_gpu_say("c2q_adreno6: s5 OOB_GPU_SET acked! gx_gdscr=%#x(%s) sptp=%#x\n",

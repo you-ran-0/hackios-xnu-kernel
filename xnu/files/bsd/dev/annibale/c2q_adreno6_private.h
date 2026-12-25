@@ -170,6 +170,8 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define G_GMU2HOST_INTR_INFO            GMU_REG(0x5192)
 #define G_GMU2HOST_INTR_MASK            GMU_REG(0x5193)
 #define G_HOST2GMU_INTR_SET             GMU_REG(0x5194)
+#define G_HOST2GMU_INTR_CLR             GMU_REG(0x5195)
+#define G_HOST2GMU_INTR_RAW_INFO        GMU_REG(0x5196)
 #define G_GENERAL_7                     GMU_REG(0x51cc)
 #define G_AO_HOST_INTERRUPT_CLR         GMU_REG(0x9304)
 #define G_AO_HOST_INTERRUPT_STATUS      GMU_REG(0x9305)
@@ -289,6 +291,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define C2Q_HFI_H2F_MSG_PERF_TABLE      4u
 #define C2Q_HFI_H2F_MSG_START           10u
 #define C2Q_HFI_H2F_MSG_CORE_FW_START   14u
+#define C2Q_HFI_H2F_MSG_GX_BW_PERF_VOTE 30u
 
 struct c2q_hfi_qtbl_hdr {
 	uint32_t version, size, qhdr0_offset, qhdr_size, num_queues, active_queues;
