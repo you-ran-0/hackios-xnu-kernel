@@ -553,8 +553,14 @@ annibale_env_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 			snprintf(annibale_env, sizeof(annibale_env),
 			    "backboardd:FD_MESA_DEBUG=%s SpringBoard:FD_MESA_DEBUG=%s "
 			    "iconservicesagent:FD_MESA_DEBUG=%s MercuryPosterExtension:FD_MESA_DEBUG=%s "
-			    "cameracaptured:FD_MESA_DEBUG=%s",
-			    dbg, dbg, dbg, dbg, dbg);
+			    "cameracaptured:FD_MESA_DEBUG=%s WidgetRenderer_Default:FD_MESA_DEBUG=%s "
+			    "FitnessWidget:FD_MESA_DEBUG=%s LegacyPoster:FD_MESA_DEBUG=%s "
+			    "PosterBoard:FD_MESA_DEBUG=%s SBRendererService:FD_MESA_DEBUG=%s "
+			    "Preferences:FD_MESA_DEBUG=%s MobileSafari:FD_MESA_DEBUG=%s "
+			    "chronod:FD_MESA_DEBUG=%s PhotosPosterProvider:FD_MESA_DEBUG=%s "
+			    "WeatherPoster:FD_MESA_DEBUG=%s ClockPosterExtension:FD_MESA_DEBUG=%s",
+			    dbg, dbg, dbg, dbg, dbg, dbg, dbg, dbg,
+			    dbg, dbg, dbg, dbg, dbg, dbg, dbg, dbg);
 			printf("annibale: env seeded from fd_dbg='%s'\n", dbg);
 		}
 	}

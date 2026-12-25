@@ -355,7 +355,7 @@ static TUNABLE(uint32_t, g_non_pac_rw_pid, "non_pac_rw_pid", 16);
  * non_pac_batch=1 : after a safe trap, batch-rewrite RET/BR/BLR PAC insns in that 16 KB page
  * non_pac_batch=2 : also batch-rewrite PACIA/IB/DA/DB (bit 12 == 0, never AUT*)
  */
-static TUNABLE(uint32_t, g_non_pac_batch, "non_pac_batch", 1);
+static TUNABLE(uint32_t, g_non_pac_batch, "non_pac_batch", 2);
 static uint32_t g_non_pac_rw_armed = 0;
 static uint64_t g_non_pac_emulated_cnt = 0;
 static uint32_t g_non_pac_log_cnt = 0;
@@ -585,6 +585,13 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 				}
 				volatile uint32_t *slots = (volatile uint32_t *)page_kva;
 				uint32_t words = (uint32_t)(PAGE_SIZE >> 2);
+				uint64_t dirty[64];
+				bool batched = (words <= 4096u);
+				if (batched) {
+					for (uint32_t w = 0; w < 64u; w++) {
+						dirty[w] = 0ULL;
+					}
+				}
 				for (uint32_t i = 0; i < words; i++) {
 					uint32_t cur = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
 					struct non_pac_decoded d2 = non_pac_decode(cur);
@@ -605,15 +612,35 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 					}
 					__atomic_store_n(&slots[i], d2.replacement, __ATOMIC_RELEASE);
 					uint64_t off = (uint64_t)i << 2;
-					__asm__ volatile (
-						"dc cvau, %0\n"
-						"dsb ish\n"
-						"ic ivau, %1\n"
-						:: "r" (page_kva + off), "r" (page_uva + off)
-						: "memory");
+					if (batched) {
+						__asm__ volatile ("dc cvau, %0" :: "r" (page_kva + off) : "memory");
+						dirty[i >> 6] |= (1ULL << (i & 63u));
+					} else {
+						__asm__ volatile (
+							"dc cvau, %0\n"
+							"dsb ish\n"
+							"ic ivau, %1\n"
+							:: "r" (page_kva + off), "r" (page_uva + off)
+							: "memory");
+					}
 					count++;
 				}
 				if (count > 0u) {
+					if (batched) {
+						__asm__ volatile ("dsb ish" ::: "memory");
+						for (uint32_t w = 0; w < 64u; w++) {
+							uint64_t bits = dirty[w];
+							if (!bits) {
+								continue;
+							}
+							for (uint32_t b = 0; b < 64u; b++) {
+								if (bits & (1ULL << b)) {
+									uint64_t off = (uint64_t)((w << 6) | b) << 2;
+									__asm__ volatile ("ic ivau, %0" :: "r" (page_uva + off) : "memory");
+								}
+							}
+						}
+					}
 					__asm__ volatile ("dsb ish\n\tisb\n" ::: "memory");
 				}
 			}

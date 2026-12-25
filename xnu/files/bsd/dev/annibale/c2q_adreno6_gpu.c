@@ -29,6 +29,7 @@ static bool g_gpu_faulted;
 static bool g_fault_logged;
 static bool g_gpu_coherent;
 static bool g_gpu_wfi;
+static uint64_t g_gmem_base;
 
 static struct c2q_va_range g_free[C2Q_MAX_FREE_RANGES];
 static uint32_t g_free_cnt;
@@ -156,12 +157,15 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_last_fence = 0;
 	g_retired_fence = 0;
 	g_freq_changes = 1u;
-	uint32_t coh = 0u, wfi = 0u;
+	uint32_t coh = 0u, wfi = 0u, gmem_base = 0u;
 	(void)PE_parse_boot_argn("gpu_coherent", &coh, sizeof(coh));
 	(void)PE_parse_boot_argn("gpu_wfi", &wfi, sizeof(wfi));
+	(void)PE_parse_boot_argn("gmem_base", &gmem_base, sizeof(gmem_base));
 	g_gpu_coherent = (coh == 1u);
 	g_gpu_wfi = (wfi != 0u);
-	c2q_gpu_say("c2q_adreno6: backend config coherent=%u wfi=%u\n", g_gpu_coherent, g_gpu_wfi);
+	g_gmem_base = (uint64_t)gmem_base;
+	c2q_gpu_say("c2q_adreno6: backend config coherent=%u wfi=%u gmem_base=%#llx\n",
+	    g_gpu_coherent, g_gpu_wfi, (unsigned long long)g_gmem_base);
 	__atomic_store_n(&g_fault_logged, false, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_gpu_faulted, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_gpu_on, true, __ATOMIC_RELEASE);
@@ -196,7 +200,7 @@ c2q_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x02: *value = C2Q_A650_GMEM_SIZE; break;        /* GMEM_SIZE: 0x120000 */
 	case 0x03: *value = C2Q_A650_CHIP_ID; break;          /* CHIP_ID: 0x06050002 */
 	case 0x04: *value = c2q_a650_gpu_hz[7]; break;        /* MAX_FREQ: 670 MHz */
-	case 0x06: *value = 0x100000ULL; break;               /* GMEM_BASE: Linux a6xx */
+	case 0x06: *value = g_gmem_base; break;               /* GMEM_BASE: 0 on A650 family (Linux adreno_gpu.c) */
 	case 0x07: *value = 1ULL; break;                      /* PRIORITIES: RB0 only */
 	case 0x08:                                            /* PP_PGTABLE */
 	case 0x09:                                            /* FAULTS */
