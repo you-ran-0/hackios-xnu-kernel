@@ -59,15 +59,17 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define C2Q_NO_READING          (-10000)
 
 #define C2Q_TICK_MS             50u
-#define C2Q_DOWN_MS             200u
-#define C2Q_BOOST_MS            800u
-#define C2Q_BOOT_BOOST_MS       30000u
+#define C2Q_DOWN_MS             150u
+#define C2Q_BOOST_MS            500u
+#define C2Q_BOOT_BOOST_MS       45000u
 #define C2Q_BUSY_TARGET         800u
 #define C2Q_REPORT_MS           30000u
 
-#define C2Q_HOT_TENTHS          880     /* 88.0 C: step down 1 level per tick */
-#define C2Q_RELEASE_TENTHS      810     /* 81.0 C: step up 1 level every RISE_TICKS */
-#define C2Q_CUT_TENTHS          920     /* 92.0 C (or no valid reading): immediate floor */
+/* Stay strictly below SM8250 hardware LMh (~85 C cliff that slashes Gold to 1056 MHz). */
+#define C2Q_HOT_TENTHS          790     /* 79.0 C: step down 1 level every HOT_TICKS */
+#define C2Q_RELEASE_TENTHS      740     /* 74.0 C: step up 1 level every RISE_TICKS */
+#define C2Q_CUT_TENTHS          880     /* 88.0 C (or no valid reading): immediate floor */
+#define C2Q_HOT_TICKS           2u      /* 100 ms per gentle step down */
 #define C2Q_RISE_TICKS          4u      /* 200 ms per step up */
 
 static const struct {
@@ -75,11 +77,13 @@ static const struct {
 	vm_offset_t epss_phys;
 	uint32_t tsens_first;
 	uint32_t tsens_last;
+	uint32_t default_ceil_mhz;
 	uint32_t boost_mhz;
 } c2q_dom_cfg[C2Q_DOMAINS] = {
-	{ "Silver", 0x18591000UL, 1u,  4u, 1700u },
-	{ "Gold",   0x18592000UL, 7u, 14u, 2419u },
-	{ "Prime",  0x18593000UL, 7u, 14u, 2841u },
+	/* Silver capped cool (1344 MHz) to save die thermal budget for big/Prime UI encode. */
+	{ "Silver", 0x18591000UL, 1u,  4u, 1344u, 1171u },
+	{ "Gold",   0x18592000UL, 7u, 14u, 2150u, 2054u },
+	{ "Prime",  0x18593000UL, 7u, 14u, 3091u, 2841u },
 };
 
 static struct {
@@ -94,10 +98,12 @@ static struct {
 	uint32_t boost;
 	uint32_t now;
 	uint32_t limit;
+	uint32_t hot_step_ticks;
 	uint32_t cool_ticks;
 	uint64_t low_since;
 	uint32_t changes;
 	uint32_t hot_ticks;
+	uint32_t peak_busy;
 	int32_t last_temp;
 	int32_t peak_temp;
 } c2q_dom[C2Q_DOMAINS];
@@ -264,11 +270,15 @@ c2q_epss_probe_domain(uint32_t d, uint32_t cap_mhz)
 		}
 	}
 
+	uint32_t eff_cap_mhz = c2q_dom_cfg[d].default_ceil_mhz;
+	if (cap_mhz != 0u && (eff_cap_mhz == 0u || cap_mhz < eff_cap_mhz)) {
+		eff_cap_mhz = cap_mhz;
+	}
 	pd->ceiling = pd->count - 1u;
-	if (cap_mhz != 0u) {
+	if (eff_cap_mhz != 0u) {
 		pd->ceiling = 0u;
 		for (uint32_t i = 0; i < pd->count; i++) {
-			if (pd->khz[i] <= cap_mhz * 1000u) {
+			if (pd->khz[i] <= eff_cap_mhz * 1000u) {
 				pd->ceiling = i;
 			}
 		}
@@ -324,19 +334,26 @@ c2q_perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool 
 
 	if (!valid || t >= C2Q_CUT_TENTHS) {
 		pd->limit = 0u;
+		pd->hot_step_ticks = 0u;
 		pd->cool_ticks = 0u;
 		pd->hot_ticks++;
 	} else if (t >= C2Q_HOT_TENTHS) {
-		if (pd->limit > 0u) {
-			pd->limit--;
-		}
 		pd->cool_ticks = 0u;
 		pd->hot_ticks++;
+		if (++pd->hot_step_ticks >= C2Q_HOT_TICKS) {
+			if (pd->limit > 0u) {
+				pd->limit--;
+			}
+			pd->hot_step_ticks = 0u;
+		}
 	} else if (t < C2Q_RELEASE_TENTHS && pd->limit < pd->ceiling) {
+		pd->hot_step_ticks = 0u;
 		if (++pd->cool_ticks >= C2Q_RISE_TICKS) {
 			pd->limit++;
 			pd->cool_ticks = 0u;
 		}
+	} else {
+		pd->hot_step_ticks = 0u;
 	}
 
 	if (c2q_cf_mode == 3u || (c2q_boot_until != 0ULL && now < c2q_boot_until)) {
@@ -371,15 +388,17 @@ c2q_report_window(void)
 		uint32_t hw_mhz = c2q_epss_current_khz(d) / 1000u;
 		int32_t pk = pd->peak_temp;
 		if (pk == C2Q_NO_READING) {
-			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u temp=none\n",
-			    d, c2q_dom_cfg[d].name, hw_mhz, pd->khz[pd->now] / 1000u, pd->changes, pd->hot_ticks);
-		} else {
-			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u peak=%d.%d C lim=%u MHz\n",
+			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u busy=%u%% temp=none\n",
 			    d, c2q_dom_cfg[d].name, hw_mhz, pd->khz[pd->now] / 1000u, pd->changes, pd->hot_ticks,
-			    pk / 10, (pk < 0 ? -pk : pk) % 10, pd->khz[pd->limit] / 1000u);
+			    pd->peak_busy / 10u);
+		} else {
+			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u busy=%u%% peak=%d.%d C lim=%u MHz\n",
+			    d, c2q_dom_cfg[d].name, hw_mhz, pd->khz[pd->now] / 1000u, pd->changes, pd->hot_ticks,
+			    pd->peak_busy / 10u, pk / 10, (pk < 0 ? -pk : pk) % 10, pd->khz[pd->limit] / 1000u);
 		}
 		pd->changes = 0u;
 		pd->hot_ticks = 0u;
+		pd->peak_busy = 0u;
 		pd->peak_temp = C2Q_NO_READING;
 	}
 	c2q_cf_say("c2q_cpufreq: aux temps gpu0=%s%d.%d C ddr=%s%d.%d C\n",
@@ -436,6 +455,9 @@ c2q_governor_thread(void *arg __unused, wait_result_t wr __unused)
 
 			if (!pd->ours || !pd->known) {
 				continue;
+			}
+			if (busy[d] > pd->peak_busy) {
+				pd->peak_busy = busy[d];
 			}
 			bool valid = c2q_tsens_range_max(0u, c2q_dom_cfg[d].tsens_first, c2q_dom_cfg[d].tsens_last, &t);
 			if (valid) {
