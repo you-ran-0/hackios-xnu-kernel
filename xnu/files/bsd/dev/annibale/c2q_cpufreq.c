@@ -60,13 +60,13 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
 #define C2Q_TICK_MS             50u
 #define C2Q_DOWN_MS             200u
-#define C2Q_BOOST_MS            500u
+#define C2Q_BOOST_MS            1500u
 #define C2Q_BOOT_BOOST_MS       45000u
 #define C2Q_BUSY_TARGET         800u
 #define C2Q_REPORT_MS           30000u
 
-#define C2Q_HOT_TENTHS          850     /* 85.0 C: step down 1 level per tick */
-#define C2Q_RELEASE_TENTHS      780     /* 78.0 C: step up 1 level every RISE_TICKS */
+#define C2Q_HOT_TENTHS          880     /* 88.0 C: step down 1 level per tick */
+#define C2Q_RELEASE_TENTHS      810     /* 81.0 C: step up 1 level every RISE_TICKS */
 #define C2Q_CUT_TENTHS          920     /* 92.0 C (or no valid reading): immediate floor */
 #define C2Q_RISE_TICKS          4u      /* 200 ms per step up */
 

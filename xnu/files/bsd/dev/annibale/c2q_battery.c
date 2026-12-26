@@ -6,7 +6,7 @@
  * Strictly READ-ONLY on all I2C slaves (never writes fuel gauge or charger config registers).
  *
  * Hardware parameters verified from live.dtb & pinctrl-sm8250.c:
- *   - Bus:   /soc/i2c@980000 (QUPv3 SE0), SM8250 TLMM WEST tile (0x0f100000):
+ *   - Bus:   /soc/i2c@980000 (QUPv3 SE0), SM8250 TLMM NORTH tile (0x0f900000):
  *              SDA = gpio28, SCL = gpio29 (saved & restored around each read burst)
  *   - FG:    7-bit address 0x36 (ModelGauge m5, 16-bit little-endian):
  *              0x00 STATUS, 0x05 REP_CAP, 0x06 REP_SOC (1/256 %), 0x08 TEMP (1/256 C),
@@ -34,7 +34,7 @@ extern void loader_log_line(const char *line);
 extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 
-#define C2Q_TLMM_WEST_PHYS              0x0f100000UL
+#define C2Q_TLMM_NORTH_PHYS             0x0f900000UL
 #define C2Q_TLMM_TILE_SIZE              0x00100000UL
 #define C2Q_BAT_SDA_GPIO                28u
 #define C2Q_BAT_SCL_GPIO                29u
@@ -68,7 +68,7 @@ extern bool disable_kprintf_output;
 #define C2Q_BAT_POLL_MS                 5000u
 #define C2Q_BAT_REPORT_EVERY            12u     /* log ~1/min */
 
-static vm_offset_t tlmm_west;
+static vm_offset_t tlmm_north;
 
 static void c2q_bat_say(const char *format, ...) __printflike(1, 2);
 
@@ -117,15 +117,15 @@ bat_tlmm_cfg(uint32_t pin, bool oe_low)
 {
 	uint32_t cfg = (3u & 3u) | ((1u & 7u) << 6) | (oe_low ? (1u << 9) : 0u);
 	if (oe_low) {
-		bat_wr(tlmm_west, pin * 0x1000u + 0x04u, 0u);
+		bat_wr(tlmm_north, pin * 0x1000u + 0x04u, 0u);
 	}
-	bat_wr(tlmm_west, pin * 0x1000u, cfg);
+	bat_wr(tlmm_north, pin * 0x1000u, cfg);
 }
 
 static inline bool
 bat_tlmm_in(uint32_t pin)
 {
-	return (bat_rd(tlmm_west, pin * 0x1000u + 0x04u) & 1u) != 0;
+	return (bat_rd(tlmm_north, pin * 0x1000u + 0x04u) & 1u) != 0;
 }
 
 static inline void
@@ -282,8 +282,8 @@ chg_read8(uint8_t reg, uint8_t *out)
 static bool
 c2q_battery_sample(struct annibale_battery_state *st, bool verbose_raw)
 {
-	uint32_t saved_sda_cfg = bat_rd(tlmm_west, C2Q_BAT_SDA_GPIO * 0x1000u);
-	uint32_t saved_scl_cfg = bat_rd(tlmm_west, C2Q_BAT_SCL_GPIO * 0x1000u);
+	uint32_t saved_sda_cfg = bat_rd(tlmm_north, C2Q_BAT_SDA_GPIO * 0x1000u);
+	uint32_t saved_scl_cfg = bat_rd(tlmm_north, C2Q_BAT_SCL_GPIO * 0x1000u);
 
 	bat_tlmm_cfg(C2Q_BAT_SDA_GPIO, false);
 	bat_tlmm_cfg(C2Q_BAT_SCL_GPIO, false);
@@ -291,8 +291,8 @@ c2q_battery_sample(struct annibale_battery_state *st, bool verbose_raw)
 
 	bool bus_idle = bat_tlmm_in(C2Q_BAT_SDA_GPIO) && bat_tlmm_in(C2Q_BAT_SCL_GPIO);
 	if (!bus_idle) {
-		bat_wr(tlmm_west, C2Q_BAT_SDA_GPIO * 0x1000u, saved_sda_cfg);
-		bat_wr(tlmm_west, C2Q_BAT_SCL_GPIO * 0x1000u, saved_scl_cfg);
+		bat_wr(tlmm_north, C2Q_BAT_SDA_GPIO * 0x1000u, saved_sda_cfg);
+		bat_wr(tlmm_north, C2Q_BAT_SCL_GPIO * 0x1000u, saved_scl_cfg);
 		if (verbose_raw) {
 			c2q_bat_say("c2q_battery: I2C bus busy/low (sda=%u scl=%u)\n",
 			    (unsigned)bat_tlmm_in(C2Q_BAT_SDA_GPIO),
@@ -330,8 +330,8 @@ c2q_battery_sample(struct annibale_battery_state *st, bool verbose_raw)
 		    pmic_id, (unsigned)pmic_ok, saved_sda_cfg, saved_scl_cfg);
 	}
 
-	bat_wr(tlmm_west, C2Q_BAT_SDA_GPIO * 0x1000u, saved_sda_cfg);
-	bat_wr(tlmm_west, C2Q_BAT_SCL_GPIO * 0x1000u, saved_scl_cfg);
+	bat_wr(tlmm_north, C2Q_BAT_SDA_GPIO * 0x1000u, saved_sda_cfg);
+	bat_wr(tlmm_north, C2Q_BAT_SCL_GPIO * 0x1000u, saved_scl_cfg);
 
 	if (!ok) {
 		return false;
@@ -405,9 +405,9 @@ c2q_battery_sample(struct annibale_battery_state *st, bool verbose_raw)
 static void
 c2q_battery_thread(void *arg __unused, wait_result_t wr __unused)
 {
-	tlmm_west = ml_io_map(C2Q_TLMM_WEST_PHYS, C2Q_TLMM_TILE_SIZE);
-	if (tlmm_west == 0) {
-		c2q_bat_say("c2q_battery: cannot map TLMM WEST\n");
+	tlmm_north = ml_io_map(C2Q_TLMM_NORTH_PHYS, C2Q_TLMM_TILE_SIZE);
+	if (tlmm_north == 0) {
+		c2q_bat_say("c2q_battery: cannot map TLMM NORTH\n");
 		thread_terminate(current_thread());
 		return;
 	}

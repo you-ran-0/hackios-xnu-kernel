@@ -547,21 +547,44 @@ annibale_env_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unu
 
 	if (!annibale_env_seeded) {
 		annibale_env_seeded = true;
+		static const char *const ui_procs[] = {
+			"backboardd", "SpringBoard", "iconservicesagent", "MercuryPosterExtension",
+			"cameracaptured", "WidgetRenderer_Default", "FitnessWidget", "LegacyPoster",
+			"PosterBoard", "SBRendererService", "Preferences", "MobileSafari",
+			"chronod", "PhotosPosterProvider", "WeatherPoster", "ClockPosterExtension",
+			"com.apple.MapKit.SnapshotService",
+		};
+		size_t pos = strlen(annibale_env);
 		dbg[0] = '\0';
-		if (annibale_env[0] == '\0' &&
-		    PE_parse_boot_argn("fd_dbg", dbg, sizeof(dbg)) && dbg[0] != '\0') {
-			snprintf(annibale_env, sizeof(annibale_env),
-			    "backboardd:FD_MESA_DEBUG=%s SpringBoard:FD_MESA_DEBUG=%s "
-			    "iconservicesagent:FD_MESA_DEBUG=%s MercuryPosterExtension:FD_MESA_DEBUG=%s "
-			    "cameracaptured:FD_MESA_DEBUG=%s WidgetRenderer_Default:FD_MESA_DEBUG=%s "
-			    "FitnessWidget:FD_MESA_DEBUG=%s LegacyPoster:FD_MESA_DEBUG=%s "
-			    "PosterBoard:FD_MESA_DEBUG=%s SBRendererService:FD_MESA_DEBUG=%s "
-			    "Preferences:FD_MESA_DEBUG=%s MobileSafari:FD_MESA_DEBUG=%s "
-			    "chronod:FD_MESA_DEBUG=%s PhotosPosterProvider:FD_MESA_DEBUG=%s "
-			    "WeatherPoster:FD_MESA_DEBUG=%s ClockPosterExtension:FD_MESA_DEBUG=%s",
-			    dbg, dbg, dbg, dbg, dbg, dbg, dbg, dbg,
-			    dbg, dbg, dbg, dbg, dbg, dbg, dbg, dbg);
+		if (pos == 0 && PE_parse_boot_argn("fd_dbg", dbg, sizeof(dbg)) && dbg[0] != '\0') {
+			for (unsigned i = 0; i < sizeof(ui_procs) / sizeof(ui_procs[0]) && pos + 64 < sizeof(annibale_env); i++) {
+				int w = snprintf(annibale_env + pos, sizeof(annibale_env) - pos,
+				    "%s%s:FD_MESA_DEBUG=%s", pos ? " " : "", ui_procs[i], dbg);
+				if (w > 0 && (size_t)w < sizeof(annibale_env) - pos) {
+					pos += (size_t)w;
+				}
+			}
 			printf("annibale: env seeded from fd_dbg='%s'\n", dbg);
+		}
+		uint32_t pw_off = 0;
+		if (PE_parse_boot_argn("prewarm_off", &pw_off, sizeof(pw_off)) && pw_off != 0u) {
+			for (unsigned i = 0; i < sizeof(ui_procs) / sizeof(ui_procs[0]) && pos + 80 < sizeof(annibale_env); i++) {
+				int w = snprintf(annibale_env + pos, sizeof(annibale_env) - pos,
+				    "%s%s:ANNIBALE_PREWARM_OFF=1%s%s", pos ? " " : "", ui_procs[i],
+				    pw_off >= 2u ? " " : "",
+				    pw_off >= 2u ? ui_procs[i] : "");
+				if (w > 0 && (size_t)w < sizeof(annibale_env) - pos) {
+					pos += (size_t)w;
+				}
+				if (pw_off >= 2u && pos + 32 < sizeof(annibale_env)) {
+					int w2 = snprintf(annibale_env + pos, sizeof(annibale_env) - pos,
+					    ":ANNIBALE_HARVEST_OFF=1");
+					if (w2 > 0 && (size_t)w2 < sizeof(annibale_env) - pos) {
+						pos += (size_t)w2;
+					}
+				}
+			}
+			printf("annibale: env seeded prewarm_off=%u (%zu B)\n", pw_off, pos);
 		}
 	}
 	if (req->newptr == USER_ADDR_NULL) {

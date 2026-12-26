@@ -20,6 +20,7 @@
  * Ported from hakios-arm64e-dada's bsd/dev/hakios_dada_dpu.c (APSL 2.0). Included by
  * MiniIOMobileFramebuffer.cpp.
  */
+extern "C" bool annibale_platform_is_c2q(void);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" boolean_t pmap_valid_address(uint64_t pa);
@@ -35,7 +36,7 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_MDSS_PHYS          0x0ae00000UL
 #define FLIP_MDSS_SIZE          0x94000UL
 #define FLIP_MDP                0x1000u
-#define FLIP_CTL(n)             (FLIP_MDP + 0x15000u + 0x1000u * (n))
+#define FLIP_CTL(n)             (FLIP_MDP + (annibale_platform_is_c2q() ? (0x1000u + 0x200u * (n)) : (0x15000u + 0x1000u * (n))))
 #define FLIP_CTL_LAYER(n)       (4u * (n))
 #define FLIP_CTL_TOP            0x014
 #define FLIP_CTL_FLUSH          0x018
@@ -44,7 +45,7 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_CTL_FETCH_ACTIVE   0x0fc
 #define FLIP_CTL_FLUSH_CTL      (1u << 17)
 #define FLIP_LM(n)              (FLIP_MDP + 0x44000u + 0x1000u * (n))
-#define FLIP_INTF(n)            (FLIP_MDP + 0x34000u + 0x1000u * (n))
+#define FLIP_INTF(n)            (FLIP_MDP + (annibale_platform_is_c2q() ? (0x6a000u + 0x800u * (n)) : (0x34000u + 0x1000u * (n))))
 #define FLIP_INTF_MDP_FRAMES    0xa4
 #define FLIP_INTF_FRAME_COUNT   0xac
 #define FLIP_INTF_TEAR_COUNT    0x298
@@ -52,9 +53,9 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_INTF_AUTOREFRESH   0x2b4
 #define FLIP_AUTOREFRESH_ENABLE (1u << 31)
 #define FLIP_EXTERNAL_TE        (1u << 20)
-#define FLIP_DISP_AHB_CBCR      0x80b0
-#define FLIP_DISP_MDP_CBCR      0x8010
-#define FLIP_DISP_GDSCR         0x9000
+#define FLIP_DISP_AHB_CBCR      (annibale_platform_is_c2q() ? 0x2080u : 0x80b0u)
+#define FLIP_DISP_MDP_CBCR      (annibale_platform_is_c2q() ? 0x200cu : 0x8010u)
+#define FLIP_DISP_GDSCR         (annibale_platform_is_c2q() ? 0x3000u : 0x9000u)
 #define FLIP_SSPP_SRC_SIZE      0x00
 #define FLIP_SSPP_SRC_XY        0x08
 #define FLIP_SSPP_OUT_SIZE      0x0c
@@ -63,9 +64,10 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_SSPP_YSTRIDE0      0x24
 #define FLIP_SSPP_SRC_FORMAT    0x30
 #define FLIP_SSPP_OP_MODE       0x38
-#define FLIP_SPLASH_PHYS        0xfc800000UL    /* DT splash_region, 43 MiB */
-#define FLIP_SPLASH_SIZE        0x2b00000UL
+#define FLIP_SPLASH_PHYS        (annibale_platform_is_c2q() ? 0x9c000000UL : 0xfc800000UL)
+#define FLIP_SPLASH_SIZE        (annibale_platform_is_c2q() ? 0x2300000UL : 0x2b00000UL)
 #define FLIP_PIPES              10u
+#define FLIP_ACTIVE_PIPES       (annibale_platform_is_c2q() ? 8u : FLIP_PIPES)
 
 static const struct {
 	const char *    name;
@@ -141,19 +143,25 @@ flip_branch_on(vm_offset_t cbcr, const char * name)
 static bool
 flip_clocks(void)
 {
-	static const struct {
+	struct flip_branch {
 		uint32_t        off;
 		const char *    name;
 		bool            needed;
-	} branches[] = {
-		{ FLIP_DISP_AHB_CBCR, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
-		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { FLIP_DISP_MDP_CBCR, "disp_cc_mdss_mdp_clk", true },
+	};
+	static const struct flip_branch k90_branches[] = {
+		{ 0x80b0, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
+		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { 0x8010, "disp_cc_mdss_mdp_clk", true },
 		{ 0x8030, "disp_cc_mdss_vsync_clk", false },
 	};
-	vm_offset_t gcc = ml_io_map(0x127000UL, 0x1000), dispcc;
+	static const struct flip_branch c2q_branches[] = {
+		{ 0x2080, "disp_cc_mdss_ahb_clk", true }, { 0x4004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
+		{ 0x200c, "disp_cc_mdss_mdp_clk", true }, { 0x2024, "disp_cc_mdss_vsync_clk", false },
+	};
+	const bool c2q = annibale_platform_is_c2q();
+	vm_offset_t gcc = ml_io_map(c2q ? 0x10b000UL : 0x127000UL, 0x1000), dispcc;
 	uint32_t gdsc;
 
-	if (gcc == 0 || !flip_branch_on(gcc + 0x004, "gcc_disp_ahb_clk")) {
+	if (gcc == 0 || !flip_branch_on(gcc + (c2q ? 0x020 : 0x004), c2q ? "gcc_qmip_disp_ahb_clk" : "gcc_disp_ahb_clk")) {
 		return false;
 	}
 	dispcc = ml_io_map(0x0af00000UL, 0x10000);
@@ -165,7 +173,10 @@ flip_clocks(void)
 	if (!(gdsc >> 31)) {
 		return false;
 	}
-	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+	const struct flip_branch *branches = c2q ? c2q_branches : k90_branches;
+	unsigned count = c2q ? (unsigned)(sizeof(c2q_branches) / sizeof(c2q_branches[0]))
+	    : (unsigned)(sizeof(k90_branches) / sizeof(k90_branches[0]));
+	for (unsigned i = 0; i < count; i++) {
 		if (!flip_branch_on(dispcc + branches[i].off, branches[i].name) && branches[i].needed) {
 			return false;
 		}
@@ -218,7 +229,7 @@ flip_look(uint64_t fb)
 		    flip_rd(c + FLIP_CTL_FLUSH), flip_rd(c + FLIP_CTL_START), flip_rd(c + FLIP_CTL_INTF_ACTIVE),
 		    flip_rd(c + FLIP_CTL_FETCH_ACTIVE));
 	}
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+	for (unsigned p = 0; p < FLIP_ACTIVE_PIPES; p++) {
 		uint32_t b = FLIP_MDP + flipPipe[p].base;
 
 		if (flip_rd(b + FLIP_SSPP_SRC0_ADDR) == 0 && flip_rd(b + FLIP_SSPP_SRC_SIZE) == 0) {
@@ -308,7 +319,7 @@ static void
 flip_program(int which)
 {
 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+	for (unsigned p = 0; p < FLIP_ACTIVE_PIPES; p++) {
 		if (flip.pipes & (1u << p)) {
 			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
 		}
@@ -379,7 +390,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		return;
 	}
 	/* the pipes that read A, or B where a kernel before this one left them */
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+	for (unsigned p = 0; p < FLIP_ACTIVE_PIPES; p++) {
 		uint32_t at = flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR);
 
 		if (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&
@@ -707,7 +718,7 @@ MiniIOMobileFramebufferQuiesce(void)
 			return false;
 		}
 	}
-	for (unsigned p = 0; p < FLIP_PIPES; p++) {
+	for (unsigned p = 0; p < FLIP_ACTIVE_PIPES; p++) {
 		if ((flip.pipes & (1u << p)) &&
 		    flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR) != (uint32_t)(flip.pa[0] + flip.offset[p])) {
 			annibale_tl("fb return: boot framebuffer address did not latch\n");

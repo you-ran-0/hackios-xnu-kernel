@@ -6,9 +6,20 @@
  * the verified Stage 6 path. Completely isolated from bsd/dev/adreno8/.
  */
 #include "c2q_adreno6_private.h"
+#include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
+
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
+    void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+
+#define C2Q_KGSL_INTID                  (32u + 0x12cu) /* DT /soc/qcom,kgsl-3d0@3d00000: <0 0x12c 4> */
+#define C2Q_RBBM_INT_CP_CACHE_FLUSH_TS  (1u << 20)     /* Linux a6xx.xml: CP_CACHE_FLUSH_TS */
+#define C2Q_GPU_IRQ_FLOOD               20000u
 
 #define C2Q_MAX_FREE_RANGES             2048u
 #define C2Q_FENCE_MASK                  0x07ffffffu /* keep AnnibaleGPUWait stallSlot == 0 */
@@ -47,6 +58,11 @@ static uint32_t g_last_fence;
 static uint32_t g_retired_fence;
 static uint32_t g_submit_pkt[C2Q_PKT_BUF_MAX];
 static uint32_t g_freq_changes;
+
+static uint32_t g_gpu_irqs;
+static bool g_gpu_irq_on;
+static uint64_t g_gpu_irq_window;
+static uint32_t g_gpu_irq_in_window;
 
 static inline bool
 c2q_fence_ge(uint32_t a, uint32_t b)
@@ -131,6 +147,35 @@ c2q_poll_retired(void)
 	return __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED);
 }
 
+static void
+c2q_gpu_isr(void *context __unused, uint32_t intid)
+{
+	struct c2q_a650_ctx *c = g_c2q;
+	if (!c || !c->kgsl) {
+		gic_v3_spi_mask(intid);
+		__atomic_store_n(&g_gpu_irq_on, false, __ATOMIC_RELEASE);
+		return;
+	}
+	uint32_t status = g_rd(c->kgsl, A6_RBBM_INT_0_STATUS);
+	if (status != 0u) {
+		g_wr(c->kgsl, A6_RBBM_INT_CLEAR_CMD, status);
+	}
+	uint64_t now = mach_absolute_time(), ns = 0;
+	absolutetime_to_nanoseconds(now - g_gpu_irq_window, &ns);
+	if (ns >= 100ULL * NSEC_PER_MSEC) {
+		g_gpu_irq_window = now;
+		g_gpu_irq_in_window = 0;
+	}
+	if (++g_gpu_irq_in_window > C2Q_GPU_IRQ_FLOOD) {
+		g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
+		gic_v3_spi_mask(intid);
+		__atomic_store_n(&g_gpu_irq_on, false, __ATOMIC_RELEASE);
+	}
+	(void)c2q_poll_retired();
+	__atomic_fetch_add(&g_gpu_irqs, 1u, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&g_gpu_irqs);
+}
+
 bool
 c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 {
@@ -157,15 +202,34 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_last_fence = 0;
 	g_retired_fence = 0;
 	g_freq_changes = 1u;
-	uint32_t coh = 0u, wfi = 0u, gmem_base = 0u;
+	__atomic_store_n(&g_gpu_irqs, 0u, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_gpu_irq_on, false, __ATOMIC_RELEASE);
+	g_gpu_irq_window = mach_absolute_time();
+	g_gpu_irq_in_window = 0;
+	uint32_t coh = 0u, wfi = 0u, gmem_base = 0u, want_irq = 1u;
 	(void)PE_parse_boot_argn("gpu_coherent", &coh, sizeof(coh));
 	(void)PE_parse_boot_argn("gpu_wfi", &wfi, sizeof(wfi));
 	(void)PE_parse_boot_argn("gmem_base", &gmem_base, sizeof(gmem_base));
+	(void)PE_parse_boot_argn("gpu_irq", &want_irq, sizeof(want_irq));
 	g_gpu_coherent = (coh == 1u);
 	g_gpu_wfi = (wfi != 0u);
 	g_gmem_base = (uint64_t)gmem_base;
-	c2q_gpu_say("c2q_adreno6: backend config coherent=%u wfi=%u gmem_base=%#llx\n",
-	    g_gpu_coherent, g_gpu_wfi, (unsigned long long)g_gmem_base);
+	if (want_irq != 0u && c->kgsl) {
+		g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
+		g_wr(c->kgsl, A6_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+		if (gic_v3_spi_attach(C2Q_KGSL_INTID, false, c2q_gpu_isr, NULL) == KERN_SUCCESS) {
+			__atomic_store_n(&g_gpu_irq_on, true, __ATOMIC_RELEASE);
+			g_wr(c->kgsl, A6_RBBM_INT_0_MASK, C2Q_RBBM_INT_CP_CACHE_FLUSH_TS);
+			c2q_gpu_say("c2q_adreno6: attached KGSL completion IRQ %u (mask=%#x)\n",
+			    C2Q_KGSL_INTID, C2Q_RBBM_INT_CP_CACHE_FLUSH_TS);
+		} else {
+			c2q_gpu_say("c2q_adreno6: KGSL IRQ %u attach failed; falling back to polling\n",
+			    C2Q_KGSL_INTID);
+		}
+	}
+	c2q_gpu_say("c2q_adreno6: backend config coherent=%u wfi=%u gmem_base=%#llx irq=%u\n",
+	    g_gpu_coherent, g_gpu_wfi, (unsigned long long)g_gmem_base,
+	    (unsigned)__atomic_load_n(&g_gpu_irq_on, __ATOMIC_ACQUIRE));
 	__atomic_store_n(&g_fault_logged, false, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_gpu_faulted, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_gpu_on, true, __ATOMIC_RELEASE);
@@ -528,13 +592,22 @@ c2q_gpu_done(uint32_t fence)
 uint32_t
 c2q_gpu_irqs(void)
 {
-	return 0;
+	return __atomic_load_n(&g_gpu_irqs, __ATOMIC_ACQUIRE);
 }
 
 void
-c2q_gpu_pause(uint32_t seen __unused, uint32_t poll_us, uint32_t longest_us __unused)
+c2q_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 {
-	delay_for_interval(poll_us, NSEC_PER_USEC);
+	if (!__atomic_load_n(&g_gpu_irq_on, __ATOMIC_ACQUIRE)) {
+		delay_for_interval(poll_us, NSEC_PER_USEC);
+		return;
+	}
+	assert_wait_timeout((event_t)&g_gpu_irqs, THREAD_UNINT, longest_us, NSEC_PER_USEC);
+	if (__atomic_load_n(&g_gpu_irqs, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
 }
 
 uint32_t
@@ -640,5 +713,13 @@ c2q_gpu_recover(void)
 void
 c2q_gpu_stop(void)
 {
+	if (__atomic_exchange_n(&g_gpu_irq_on, false, __ATOMIC_ACQ_REL)) {
+		if (g_c2q && g_c2q->kgsl) {
+			g_wr(g_c2q->kgsl, A6_RBBM_INT_0_MASK, 0u);
+			g_wr(g_c2q->kgsl, A6_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+		}
+		gic_v3_spi_mask(C2Q_KGSL_INTID);
+		thread_wakeup((event_t)&g_gpu_irqs);
+	}
 	__atomic_store_n(&g_gpu_on, false, __ATOMIC_RELEASE);
 }
