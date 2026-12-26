@@ -29,6 +29,8 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
+    void *parameter, integer_t priority, thread_t *new_thread);
 extern void loader_log_line(const char *line);
 extern void annibale_tl(const char *format, ...) __printflike(1, 2);
 extern bool disable_serial_output;
@@ -79,8 +81,8 @@ extern bool disable_kprintf_output;
 #define SEC_TS_MAX_FINGERS              10u
 #define SEC_TS_MAX_COORD                4095u
 
-#define C2Q_TOUCH_DEFAULT_POLL_US       4000u   /* 250 Hz idle when panel is on */
-#define C2Q_TOUCH_ACTIVE_POLL_US        2000u   /* 500 Hz while touching or within 100 ms */
+#define C2Q_TOUCH_DEFAULT_POLL_US       2000u   /* 500 Hz idle when panel is on */
+#define C2Q_TOUCH_ACTIVE_POLL_US        1000u   /* 1000 Hz while touching or within 100 ms */
 #define C2Q_TOUCH_FALLBACK_US           20000u  /* 50 Hz fallback if IRQ stays high */
 #define C2Q_TOUCH_PANEL_OFF_MS          30u
 
@@ -179,7 +181,7 @@ c2q_tlmm_get_in(vm_offset_t base, uint32_t pin)
 	return (c2q_reg_rd(base, pin * 0x1000u + 0x04u) & 1u) != 0;
 }
 
-/* ---- Open-drain GPIO bitbang I2C (~180 kHz, clock-stretching safe) ---- */
+/* ---- Open-drain GPIO bitbang I2C (~350 kHz Fast Mode, clock-stretching safe) ---- */
 
 static void
 c2q_i2c_sda(vm_offset_t base, uint32_t sda_pin, bool high)
@@ -197,7 +199,7 @@ c2q_i2c_scl_high(vm_offset_t base, uint32_t scl_pin)
 	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, false, false);
 	for (uint32_t i = 0; i < 500u; i++) {
 		if (c2q_tlmm_get_in(base, scl_pin)) {
-			c2q_udelay(2u);
+			c2q_udelay(1u);
 			return true;
 		}
 		c2q_udelay(1u);
@@ -209,17 +211,17 @@ static void
 c2q_i2c_scl_low(vm_offset_t base, uint32_t scl_pin)
 {
 	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, true, false);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 }
 
 static void
 c2q_i2c_stop(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 {
 	c2q_i2c_sda(base, sda_pin, false);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 	(void)c2q_i2c_scl_high(base, scl_pin);
 	c2q_i2c_sda(base, sda_pin, true);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 }
 
 static void
@@ -249,7 +251,7 @@ c2q_i2c_start(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 		return false;
 	}
 	c2q_i2c_sda(base, sda_pin, false);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 	c2q_i2c_scl_low(base, scl_pin);
 	return true;
 }
@@ -259,7 +261,7 @@ c2q_i2c_tx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, uint8_t b)
 {
 	for (int bit = 7; bit >= 0; bit--) {
 		c2q_i2c_sda(base, sda_pin, ((b >> bit) & 1u) != 0);
-		c2q_udelay(2u);
+		c2q_udelay(1u);
 		if (!c2q_i2c_scl_high(base, scl_pin)) {
 			c2q_i2c_scl_low(base, scl_pin);
 			return false;
@@ -267,7 +269,7 @@ c2q_i2c_tx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, uint8_t b)
 		c2q_i2c_scl_low(base, scl_pin);
 	}
 	c2q_i2c_sda(base, sda_pin, true);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 	if (!c2q_i2c_scl_high(base, scl_pin)) {
 		c2q_i2c_scl_low(base, scl_pin);
 		return false;
@@ -284,7 +286,7 @@ c2q_i2c_rx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, bool send_
 
 	c2q_i2c_sda(base, sda_pin, true);
 	for (int bit = 7; bit >= 0; bit--) {
-		c2q_udelay(2u);
+		c2q_udelay(1u);
 		if (!c2q_i2c_scl_high(base, scl_pin)) {
 			c2q_i2c_scl_low(base, scl_pin);
 			c2q_i2c_sda(base, sda_pin, true);
@@ -296,7 +298,7 @@ c2q_i2c_rx_byte(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin, bool send_
 		c2q_i2c_scl_low(base, scl_pin);
 	}
 	c2q_i2c_sda(base, sda_pin, !send_ack);
-	c2q_udelay(2u);
+	c2q_udelay(1u);
 	bool ok = c2q_i2c_scl_high(base, scl_pin);
 	c2q_i2c_scl_low(base, scl_pin);
 	c2q_i2c_sda(base, sda_pin, true);
@@ -490,12 +492,14 @@ c2q_handle_event(const uint8_t *e)
 			c2q_ts.logged++;
 			c2q_touch_say("c2q_touch: DOWN f=%u raw=(%u,%u) norm=(%u,%u)\n", tid, rx, ry, nx, ny);
 		}
+		c2q_cpufreq_touch();
 		annibale_touch_post(type, tid, nx, ny);
 	} else if (action == SEC_TS_ACTION_MOVE) {
 		uint32_t type = c2q_ts.down[tid] ? ANNIBALE_TOUCH_MOVE : ANNIBALE_TOUCH_DOWN;
 		c2q_ts.down[tid] = true;
 		c2q_ts.last_x[tid] = nx;
 		c2q_ts.last_y[tid] = ny;
+		c2q_cpufreq_touch();
 		annibale_touch_post(type, tid, nx, ny);
 	} else if (action == SEC_TS_ACTION_RELEASE) {
 		if (c2q_ts.down[tid]) {
@@ -710,7 +714,7 @@ c2q_touch_init(void)
 	if (!PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled)) || enabled == 0u) {
 		return;
 	}
-	if (kernel_thread_start(c2q_touch_thread, NULL, &thread) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(c2q_touch_thread, NULL, 92, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
 }

@@ -60,7 +60,8 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
 #define C2Q_TICK_MS             50u
 #define C2Q_DOWN_MS             200u
-#define C2Q_BOOST_MS            300u
+#define C2Q_BOOST_MS            500u
+#define C2Q_BOOT_BOOST_MS       45000u
 #define C2Q_BUSY_TARGET         800u
 #define C2Q_REPORT_MS           30000u
 
@@ -76,9 +77,9 @@ static const struct {
 	uint32_t tsens_last;
 	uint32_t boost_mhz;
 } c2q_dom_cfg[C2Q_DOMAINS] = {
-	{ "Silver", 0x18591000UL, 1u,  4u, 1400u },
-	{ "Gold",   0x18592000UL, 7u, 14u, 2000u },
-	{ "Prime",  0x18593000UL, 7u, 14u, 2400u },
+	{ "Silver", 0x18591000UL, 1u,  4u, 1700u },
+	{ "Gold",   0x18592000UL, 7u, 14u, 2419u },
+	{ "Prime",  0x18593000UL, 7u, 14u, 2841u },
 };
 
 static struct {
@@ -105,6 +106,7 @@ static vm_offset_t c2q_tsens0_base;
 static vm_offset_t c2q_tsens1_base;
 static uint64_t c2q_tsens_seen[2][C2Q_TSENS_MAX_SENSORS];
 static uint64_t c2q_touch_at;
+static uint64_t c2q_boot_until;
 static uint32_t c2q_cf_mode;
 static bool c2q_governing;
 
@@ -337,7 +339,7 @@ c2q_perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool 
 		}
 	}
 
-	if (c2q_cf_mode == 3u) {
+	if (c2q_cf_mode == 3u || (c2q_boot_until != 0ULL && now < c2q_boot_until)) {
 		return pd->limit;
 	}
 
@@ -541,6 +543,19 @@ c2q_cpufreq_init(void)
 	}
 
 	c2q_governing = (c2q_cf_mode == 1u || c2q_cf_mode == 3u);
+	if (c2q_governing) {
+		uint64_t boot_abs = 0ULL;
+		nanoseconds_to_absolutetime((uint64_t)C2Q_BOOT_BOOST_MS * NSEC_PER_MSEC, &boot_abs);
+		c2q_boot_until = mach_absolute_time() + boot_abs;
+		for (uint32_t d = 0; d < C2Q_DOMAINS; d++) {
+			int32_t t = C2Q_NO_READING;
+			if (c2q_dom[d].ours && c2q_dom[d].known &&
+			    c2q_tsens_range_max(0u, c2q_dom_cfg[d].tsens_first, c2q_dom_cfg[d].tsens_last, &t) &&
+			    t < C2Q_HOT_TENTHS) {
+				c2q_epss_set(d, c2q_dom[d].ceiling);
+			}
+		}
+	}
 	if (kernel_thread_start(c2q_governor_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

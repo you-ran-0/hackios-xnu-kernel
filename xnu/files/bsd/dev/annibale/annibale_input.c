@@ -463,6 +463,7 @@ annibale_input_init(void)
 		c2q_cpufreq_init();
 		c2q_touch_init();
 		c2q_buttons_init();
+		c2q_battery_init();
 		c2q_adreno6_init();
 	}
 	annibale_virtio_input_init();

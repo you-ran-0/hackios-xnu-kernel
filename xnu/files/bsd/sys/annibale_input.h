@@ -62,6 +62,7 @@ void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's 
 void c2q_touch_init(void);               /* boot-arg touchscreen=1 on c2q: Samsung S6SY79A touch screen */
 void c2q_touch_display_power(bool on);
 void c2q_buttons_init(void);             /* boot-arg buttons=1 on c2q: SM8250 SPMI v5 power/volume keys */
+void c2q_battery_init(void);             /* boot-arg battery=1 on c2q: MAX77705 read-only fuel gauge */
 void c2q_cpufreq_init(void);             /* boot-arg cpufreq=1|2|3 on c2q: SM8250 EPSS + TSENS governor */
 void c2q_cpufreq_touch(void);
 void c2q_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]);

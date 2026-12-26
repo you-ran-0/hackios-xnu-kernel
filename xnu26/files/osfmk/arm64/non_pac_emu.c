@@ -602,9 +602,9 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 					    d2.kind == NON_PAC_KIND_BR ||
 					    d2.kind == NON_PAC_KIND_BLR);
 					if (!allow && batch_mode >= 2u &&
-					    d2.kind == NON_PAC_KIND_PAC_DATA1 &&
-					    ((cur >> 12) & 1u) == 0u) {
-						/* PAC* only adds a tag (safe NOP on non-PAC); skip AUT* (bit 12 == 1). */
+					    ((d2.kind == NON_PAC_KIND_PAC_DATA1 && ((cur >> 12) & 1u) == 0u) ||
+					    d2.kind == NON_PAC_KIND_XPAC)) {
+						/* PAC* and XPAC* are pure NOPs on non-PAC hardware; skip AUT* (bit 12 == 1). */
 						allow = true;
 					}
 					if (!allow) {
@@ -732,8 +732,9 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 						if (g_non_pac_batch != 0u &&
 						    (d.kind == NON_PAC_KIND_RET || d.kind == NON_PAC_KIND_BR ||
 						    d.kind == NON_PAC_KIND_BLR ||
-						    (g_non_pac_batch >= 2u && d.kind == NON_PAC_KIND_PAC_DATA1 &&
-						    ((insn >> 12) & 1u) == 0u))) {
+						    (g_non_pac_batch >= 2u &&
+						    ((d.kind == NON_PAC_KIND_PAC_DATA1 && ((insn >> 12) & 1u) == 0u) ||
+						    d.kind == NON_PAC_KIND_XPAC)))) {
 							uint32_t bn = xnu_non_pac_rewrite_page(pc_untagged, g_non_pac_batch);
 							if (bn > 0u) {
 								uint64_t bp = os_atomic_inc(&g_non_pac_batch_pages, relaxed);
