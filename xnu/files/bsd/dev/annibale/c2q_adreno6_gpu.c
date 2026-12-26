@@ -12,6 +12,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
+#include <vm/vm_kern.h>
 
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
     void (*handler)(void *context, uint32_t intid), void *context);
@@ -63,6 +64,8 @@ static unsigned g_max_holes;
 static struct c2q_unmap_rec g_unmap_ring[C2Q_UNMAP_RING];
 static uint32_t g_unmap_seq;
 static uint64_t g_l2_dirty[C2Q_L2_CACHE_SLOTS / 64u];
+static vm_offset_t g_guard_va;
+static uint64_t g_guard_pte;
 
 static volatile uint32_t *g_fence_va;
 static uint64_t g_fence_iova;
@@ -288,6 +291,21 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_gpu_coherent = (coh == 1u);
 	g_gpu_wfi = (wfi != 0u);
 	g_gmem_base = (uint64_t)gmem_base;
+	if (!g_guard_va) {
+		vm_offset_t va = 0;
+		if (kmem_alloc(kernel_map, &va, C2Q_SMMU_GRANULE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS) {
+			g_guard_va = va;
+			c2q_a650_clean_range(g_guard_va, C2Q_SMMU_GRANULE);
+		}
+	}
+	if (g_guard_va) {
+		uint64_t gattr = C2Q_PTE_RO_USER | (g_gpu_coherent ? (1ULL << 2) : 0ULL) | C2Q_PTE_EXTERNAL;
+		uint64_t gpa = kvtophys(g_guard_va);
+		g_guard_pte = gpa ? (gpa | gattr) : 0ULL;
+		c2q_gpu_say("c2q_adreno6: zeroed RO guard page pa=%#llx pte=%#llx\n",
+		    (unsigned long long)gpa, (unsigned long long)g_guard_pte);
+	}
 	if (want_irq != 0u && c->kgsl) {
 		g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
 		g_wr(c->kgsl, A6_RBBM_INT_CLEAR_CMD, 0xffffffffu);
@@ -452,7 +470,7 @@ c2q_gpu_address(uint64_t size, uint32_t *refusal)
 		if (pte) *pte = C2Q_PTE_EXTERNAL;
 	}
 	uint64_t *guard = c2q_a650_pt_entry(&g_c2q->gpu_sp, addr + size);
-	if (guard) *guard = 0ULL;
+	if (guard) *guard = g_guard_pte;
 	c2q_mark_l2_dirty(addr + size);
 	g_used_bytes += span;
 	g_live_bos++;
@@ -468,6 +486,13 @@ c2q_gpu_address_free(uint64_t address, uint64_t size)
 	uint64_t span = size + C2Q_SMMU_GRANULE;
 	if (address + span > C2Q_GPU_BO_END) {
 		return;
+	}
+	uint64_t *guard = c2q_a650_pt_entry(&g_c2q->gpu_sp, address + size);
+	if (guard && g_guard_pte != 0ULL && *guard == g_guard_pte) {
+		*guard = 0ULL;
+		c2q_mark_l2_dirty(address + size);
+		c2q_flush_dirty_l2(g_c2q);
+		(void)c2q_a650_smmu_tlb_inval_range(g_c2q, &g_c2q->gpu_sp, address + size, C2Q_SMMU_GRANULE);
 	}
 	uint64_t end = address + span;
 	uint32_t ins = 0;
