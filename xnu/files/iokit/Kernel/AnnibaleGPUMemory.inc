@@ -60,6 +60,7 @@ static bool
 gpuReleaseMapping(uint64_t address, uint64_t size)
 {
 	if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_unmap(address, size)) {
+		gpuLatchStopReason(gGPUReported ? "unmap_after_reported" : !annibale_gpu_ready() ? "unmap_not_ready" : "unmap_failed", address, size);
 		gGPUReported = true;
 		return false;
 	}
@@ -115,6 +116,7 @@ AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * ga
 		    keep(b->memory, b->address, b->size, b->flags, garbage)) {
 			b->memory = NULL;
 		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
+			gpuLatchStopReason(busy ? "free_fleft_full_busy" : "free_unmap_failed", b->address, b->size);
 			gGPUReported = true;
 			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
 			return;
@@ -456,7 +458,19 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 		finalRecheck = !gpuWait(pending, GPU_RECLAIM_WAIT_MS - elapsed / NSEC_PER_MSEC);
 	}
 	if (address == 0 && *refusal == GPU_REFUSE_NO_RANGE) {
-		adreno8_bo_report_final_no_range(size, pending);
+		if (annibale_platform_is_c2q()) {
+			uint64_t used = 0, largest = 0, lost = 0;
+			uint32_t live = 0, refused = 0;
+			unsigned holes = 0, most = 0;
+
+			annibale_gpu_space(&used, &live, &largest, &holes, &most, &lost, &refused);
+			IOLog("c2q_adreno6: no GPU addresses for %llu KB: used=%llu MB live=%u largest=%llu KB holes=%u/%u lost=%llu KB refused=%u pending=%u\n",
+			    (unsigned long long) (size >> 10), (unsigned long long) (used >> 20), live,
+			    (unsigned long long) (largest >> 10), holes, most,
+			    (unsigned long long) (lost >> 10), refused, pending);
+		} else {
+			adreno8_bo_report_final_no_range(size, pending);
+		}
 	}
 	/* one line a second at most, with what the reclaims since the last one came to */
 	uint64_t since;

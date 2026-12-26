@@ -21,7 +21,7 @@ extern void gic_v3_spi_mask(uint32_t intid);
 #define C2Q_RBBM_INT_CP_CACHE_FLUSH_TS  (1u << 20)     /* Linux a6xx.xml: CP_CACHE_FLUSH_TS */
 #define C2Q_GPU_IRQ_FLOOD               20000u
 
-#define C2Q_MAX_FREE_RANGES             2048u
+#define C2Q_MAX_FREE_RANGES             8192u
 #define C2Q_FENCE_MASK                  0x07ffffffu /* keep AnnibaleGPUWait stallSlot == 0 */
 #define C2Q_MAX_SUBMIT_IBS              128u
 #define C2Q_PKT_BUF_MAX                 544u
@@ -38,13 +38,14 @@ static struct c2q_a650_ctx *g_c2q;
 static bool g_gpu_on;
 static bool g_gpu_faulted;
 static bool g_fault_logged;
+static char g_stop_diag[320];
+static uint64_t g_stop_diag_at;
 static bool g_gpu_coherent;
 static bool g_gpu_wfi;
 static uint64_t g_gmem_base;
 
 static struct c2q_va_range g_free[C2Q_MAX_FREE_RANGES];
 static uint32_t g_free_cnt;
-static uint64_t g_va_cursor;
 static uint64_t g_used_bytes;
 static uint32_t g_live_bos;
 static uint64_t g_lost_bytes;
@@ -110,16 +111,49 @@ c2q_flush_dirty_l2(struct c2q_a650_ctx *c)
 	}
 }
 
+static void
+c2q_latch_stop_diag(const char *msg)
+{
+	if (!msg || msg[0] == '\0' || g_stop_diag[0] != '\0') {
+		return;
+	}
+	strlcpy(g_stop_diag, msg, sizeof(g_stop_diag));
+	g_stop_diag_at = mach_absolute_time();
+}
+
+static void
+c2q_maybe_repeat_stop_diag(void)
+{
+	if (g_stop_diag[0] == '\0') {
+		return;
+	}
+	uint64_t now = mach_absolute_time(), ns = 0;
+	absolutetime_to_nanoseconds(now - g_stop_diag_at, &ns);
+	if (ns >= 5000ULL * NSEC_PER_MSEC) {
+		g_stop_diag_at = now;
+		c2q_gpu_say("c2q_adreno6: STOP_DIAG %s\n", g_stop_diag);
+	}
+}
+
 static bool
 c2q_check_hw_healthy(struct c2q_a650_ctx *c)
 {
-	uint32_t cb0_fsr = g_rd(c->smmu, (c->smmu_pages + C2Q_GPU_CTX) * c->smmu_page + C2Q_SMMU_CB_FSR);
+	uint32_t cb0_base = (c->smmu_pages + C2Q_GPU_CTX) * c->smmu_page;
+	uint32_t cb0_fsr = g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FSR);
 	uint32_t cb2_fsr = g_rd(c->smmu, (c->smmu_pages + C2Q_GMU_CTX) * c->smmu_page + C2Q_SMMU_CB_FSR);
 	uint32_t sgfsr = g_rd(c->smmu, C2Q_SMMU_SGFSR);
 	if ((cb0_fsr & C2Q_FSR_ALL) || (cb2_fsr & C2Q_FSR_ALL) || sgfsr) {
 		if (!__atomic_exchange_n(&g_fault_logged, true, __ATOMIC_RELAXED)) {
-			c2q_gpu_say("c2q_adreno6: runtime SMMU fault cb0=%#x cb2=%#x sgfsr=%#x\n",
-			    cb0_fsr, cb2_fsr, sgfsr);
+			uint64_t cb0_far = (uint64_t)g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FAR_LO) |
+			    ((uint64_t)g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FAR_HI) << 32);
+			uint32_t cb0_fsynr = g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FSYNR0);
+			char diag[320];
+			snprintf(diag, sizeof(diag),
+			    "SMMU fault cb0=%#x far=%#llx fsynr=%#x cb2=%#x sgfsr=%#x last=%u ret=%u",
+			    cb0_fsr, (unsigned long long)cb0_far, cb0_fsynr, cb2_fsr, sgfsr,
+			    g_last_fence, __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED));
+			c2q_latch_stop_diag(diag);
+			c2q_gpu_say("c2q_adreno6: runtime %s\n", diag);
 			c2q_a650_smmu_dump_fault(c, &c->gpu_sp);
 			c2q_a650_smmu_dump_fault(c, &c->gmu_sp);
 		}
@@ -192,7 +226,6 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_free[0].end = C2Q_GPU_BO_END;
 	g_free_cnt = 1u;
 	g_max_holes = 1u;
-	g_va_cursor = C2Q_GPU_BO_START;
 	g_used_bytes = 0;
 	g_live_bos = 0;
 	g_lost_bytes = 0;
@@ -231,6 +264,8 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	    g_gpu_coherent, g_gpu_wfi, (unsigned long long)g_gmem_base,
 	    (unsigned)__atomic_load_n(&g_gpu_irq_on, __ATOMIC_ACQUIRE));
 	__atomic_store_n(&g_fault_logged, false, __ATOMIC_RELAXED);
+	g_stop_diag[0] = '\0';
+	g_stop_diag_at = 0;
 	__atomic_store_n(&g_gpu_faulted, false, __ATOMIC_RELEASE);
 	__atomic_store_n(&g_gpu_on, true, __ATOMIC_RELEASE);
 	return true;
@@ -241,6 +276,7 @@ c2q_gpu_ready(void)
 {
 	if (!__atomic_load_n(&g_gpu_on, __ATOMIC_ACQUIRE) ||
 	    __atomic_load_n(&g_gpu_faulted, __ATOMIC_ACQUIRE) || !g_c2q) {
+		c2q_maybe_repeat_stop_diag();
 		return false;
 	}
 	return c2q_check_hw_healthy(g_c2q);
@@ -280,19 +316,10 @@ c2q_gpu_parameter(uint32_t which, uint64_t *value)
 static uint64_t
 c2q_carve_va(uint64_t span)
 {
-	/* Pass 1: next-fit from g_va_cursor; Pass 2: wrap to index 0. */
-	for (int pass = 0; pass < 2; pass++) {
-		for (uint32_t i = 0; i < g_free_cnt; i++) {
-			uint64_t s = g_free[i].start;
-			uint64_t e = g_free[i].end;
-			if (pass == 0 && e <= g_va_cursor) {
-				continue;
-			}
-			uint64_t base = (pass == 0 && s < g_va_cursor) ? g_va_cursor : s;
-			if (e - base < span) {
-				continue;
-			}
-			return base;
+	/* First-fit keeps small buffers packed low, preserving a large contiguous tail. */
+	for (uint32_t i = 0; i < g_free_cnt; i++) {
+		if (g_free[i].end - g_free[i].start >= span) {
+			return g_free[i].start;
 		}
 	}
 	return 0;
@@ -325,9 +352,16 @@ c2q_remove_va_span(uint64_t addr, uint64_t span)
 				g_max_holes = g_free_cnt;
 			}
 		} else {
-			/* Split table full: keep left side and lose right fragment until reboot. */
-			g_free[i].end = addr;
-			g_lost_bytes += (e - end);
+			/* Split table full: keep the larger half so we never discard the multi-GiB tail. */
+			uint64_t left = addr - s;
+			uint64_t right = e - end;
+			if (right > left) {
+				g_free[i].start = end;
+				g_lost_bytes += left;
+			} else {
+				g_free[i].end = addr;
+				g_lost_bytes += right;
+			}
 		}
 		return;
 	}
@@ -372,7 +406,6 @@ c2q_gpu_address(uint64_t size, uint32_t *refusal)
 	c2q_mark_l2_dirty(addr + size);
 	g_used_bytes += span;
 	g_live_bos++;
-	g_va_cursor = (addr + span < C2Q_GPU_BO_END) ? (addr + span) : C2Q_GPU_BO_START;
 	return addr;
 }
 
@@ -690,14 +723,25 @@ c2q_gpu_report(const char *why)
 	}
 	uint32_t ret = c2q_poll_retired();
 	uint32_t rptr_mem = g_c2q->rptr_bo.va ? *(volatile uint32_t *)g_c2q->rptr_bo.va : 0u;
+	uint32_t rptr = g_rd(g_c2q->kgsl, A6_CP_RB_RPTR);
+	uint32_t rbbm = g_rd(g_c2q->kgsl, A6_RBBM_STATUS);
+	uint32_t rbbm3 = g_rd(g_c2q->kgsl, A6_RBBM_STATUS3);
+	uint32_t int0 = g_rd(g_c2q->kgsl, A6_RBBM_INT_0_STATUS);
+	uint32_t cp_int = g_rd(g_c2q->kgsl, A6_CP_INTERRUPT_STATUS);
+	uint32_t hwf = g_rd(g_c2q->kgsl, A6_CP_HW_FAULT);
+	uint32_t prot = g_rd(g_c2q->kgsl, A6_CP_PROTECT_STATUS);
+	uint32_t uche = g_rd(g_c2q->kgsl, A6_UCHE_CLIENT_PF);
+	char diag[320];
+	snprintf(diag, sizeof(diag),
+	    "report why=%s last=%u ret=%u rptr=%u/%u(shd=%u) rbbm=%#x rbbm3=%#x int0=%#x cp_int=%#x hwf=%#x prot=%#x uche=%#x",
+	    why, g_last_fence, ret, rptr, g_c2q->rb0_wptr, rptr_mem,
+	    rbbm, rbbm3, int0, cp_int, hwf, prot, uche);
+	c2q_latch_stop_diag(diag);
 	c2q_gpu_say("c2q_adreno6: AnnibaleGPU %s; last=%u retired=%u rptr=%u/%u(shd=%u) scr2=%#x\n",
-	    why, g_last_fence, ret, g_rd(g_c2q->kgsl, A6_CP_RB_RPTR), g_c2q->rb0_wptr,
+	    why, g_last_fence, ret, rptr, g_c2q->rb0_wptr,
 	    rptr_mem, g_rd(g_c2q->kgsl, A6_CP_SCRATCH_REG(2)));
 	c2q_gpu_say("c2q_adreno6: hang rbbm=%#x rbbm3=%#x int0=%#x cp_int=%#x hwf=%#x prot=%#x uche=%#x\n",
-	    g_rd(g_c2q->kgsl, A6_RBBM_STATUS), g_rd(g_c2q->kgsl, A6_RBBM_STATUS3),
-	    g_rd(g_c2q->kgsl, A6_RBBM_INT_0_STATUS), g_rd(g_c2q->kgsl, A6_CP_INTERRUPT_STATUS),
-	    g_rd(g_c2q->kgsl, A6_CP_HW_FAULT), g_rd(g_c2q->kgsl, A6_CP_PROTECT_STATUS),
-	    g_rd(g_c2q->kgsl, A6_UCHE_CLIENT_PF));
+	    rbbm, rbbm3, int0, cp_int, hwf, prot, uche);
 	c2q_a650_smmu_dump_fault(g_c2q, &g_c2q->gpu_sp);
 	c2q_a650_smmu_dump_fault(g_c2q, &g_c2q->gmu_sp);
 }

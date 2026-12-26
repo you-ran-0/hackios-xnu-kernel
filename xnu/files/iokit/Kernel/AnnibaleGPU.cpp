@@ -259,6 +259,20 @@ struct annibale_worked {
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (annibale_gpu_...) */
 static bool gGPUReported;
+static char gGPUStopReason[240];
+static uint64_t gGPUStopReasonAt;
+
+static void
+gpuLatchStopReason(const char * why, uint64_t a = 0, uint64_t b = 0)
+{
+	if (gGPUStopReason[0] != '\0') {
+		return;
+	}
+	snprintf(gGPUStopReason, sizeof(gGPUStopReason), "%s a=%#llx b=%#llx",
+	    why ? why : "unknown", (unsigned long long) a, (unsigned long long) b);
+	gGPUStopReasonAt = mach_absolute_time();
+	IOLog("AnnibaleGPU: STOP_REASON %s\n", gGPUStopReason);
+}
 static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
 static bool gGPUCoherent;                       /* boot-arg gpu_coherent=1: the GPU snoops the caches (adreno8.c) */
 static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
@@ -898,7 +912,19 @@ AnnibaleGPUUserClient::start(IOService * provider)
 	}
 	if (gGPULock == NULL) return false;
 	IOLockLock(gGPULock);
-	bool available = !gGPUReported && annibale_gpu_ready();
+	bool ready = annibale_gpu_ready();
+	bool available = !gGPUReported && ready;
+	if (!available) {
+		uint64_t now = mach_absolute_time(), ns = 0;
+
+		absolutetime_to_nanoseconds(now - gGPUStopReasonAt, &ns);
+		if (ns >= 5000ULL * NSEC_PER_MSEC) {
+			gGPUStopReasonAt = now;
+			IOLog("AnnibaleGPU: refusing client (%s) gGPUReported=%u ready=%u\n",
+			    gGPUStopReason[0] ? gGPUStopReason : "backend_not_ready",
+			    gGPUReported ? 1u : 0u, ready ? 1u : 0u);
+		}
+	}
 	IOLockUnlock(gGPULock);
 	if (!available || !IOUserClient::start(provider)) {
 		return false;

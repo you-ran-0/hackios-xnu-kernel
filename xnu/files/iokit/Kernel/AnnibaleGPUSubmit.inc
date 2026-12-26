@@ -279,7 +279,9 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	if (request->fence == 0 && !gGPUReported && !slotIsolated) {
 		annibale_gpu_report("the ring is full");
 		gGPUReported = !annibale_gpu_recover();
-		if (!gGPUReported) {
+		if (gGPUReported) {
+			gpuLatchStopReason("ring_full_recover_failed", count, 0);
+		} else {
 			request->fence = annibale_gpu_submit_slot(slot, addresses, words, count);
 			if (request->fence != 0) {
 				gpuNoteSubmit(fPid);
@@ -289,6 +291,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	if (request->fence == 0 && !slotIsolated) {
 		/* The backend may have published commands before the failure. Keep every mapped
 		 * descriptor, including buffers still carrying their previous fence. */
+		gpuLatchStopReason("submit_fence_zero", count, 0);
 		gGPUReported = true;
 	}
 	seg_sub = mach_absolute_time();

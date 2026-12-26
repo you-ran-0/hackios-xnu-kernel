@@ -28,6 +28,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #define FB_DPU_SCALE_HOST_TEST 1
 

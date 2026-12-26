@@ -221,6 +221,8 @@ struct IOUserClient {
 };
 static bool a830;
 static bool annibale_platform_is_annibale() { return a830; }
+static bool annibale_platform_is_c2q() { return false; }
+static void gpuLatchStopReason(const char *, uint64_t = 0, uint64_t = 0) {}
 static bool ready, mapped_ok, unmap_ok, fence_done, recover_ok;
 static unsigned map_calls, unmap_calls, freed_addresses, done_calls, submit_calls, map_fail_at;
 static uint32_t submit_answer;
@@ -606,14 +608,16 @@ static void out_of_lock_teardown() {
 }
 static void keep_evict_bounded() {
     reset(); auto c = client(); gGPUKeep = 1;
-    /* Fill GPU_KEPT_BYTES across classes (200 MiB class 3 + 312 MiB class 2). */
-    for (unsigned i = 0; i < 10; ++i) {
-        auto *m = new IOBufferMemoryDescriptor(20ull << 20);
-        assert(c.keep(m, 0x10000000ull + i * (20ull << 20), 20ull << 20, 0));
-    }
+    /* Fill GPU_KEPT_BYTES across classes (312 MiB older class 2 + 200 MiB newer class 3). */
     for (unsigned i = 0; i < 78; ++i) {
+        now = 10 + i;
         auto *m = new IOBufferMemoryDescriptor(4ull << 20);
         assert(c.keep(m, 0x50000000ull + i * (4ull << 20), 4ull << 20, 0));
+    }
+    for (unsigned i = 0; i < 10; ++i) {
+        now = 100 + i;
+        auto *m = new IOBufferMemoryDescriptor(20ull << 20);
+        assert(c.keep(m, 0x10000000ull + i * (20ull << 20), 20ull << 20, 0));
     }
     assert(c.fKeptBytes == GPU_KEPT_BYTES);
     struct gpu_garbage garbage{};

@@ -76,6 +76,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	} else if (wasReady && !gGPUReported && !annibale_gpu_ready()) {
 		annibale_gpu_report("faulted");
 		gGPUReported = !annibale_gpu_recover();
+		if (gGPUReported) {
+			gpuLatchStopReason("wait_faulted", fence, milliseconds);
+		}
 		*st = {};
 	} else if (milliseconds >= 1000 && !gGPUReported && annibale_gpu_ready() &&
 	    (stallSlot == 0 || annibale_gpu_context_healthy((int32_t)stallSlot))) {
@@ -86,6 +89,9 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		if (stalled >= (uint64_t) GPU_STALL_MS * NSEC_PER_MSEC) {
 			annibale_gpu_report("no answer");
 			gGPUReported = !annibale_gpu_recover();
+			if (gGPUReported) {
+				gpuLatchStopReason("wait_no_answer", fence, milliseconds);
+			}
 			*st = {};
 		}
 	}
