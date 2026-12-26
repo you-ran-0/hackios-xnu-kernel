@@ -77,6 +77,7 @@ extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void IOSleep(unsigned int milliseconds);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern bool annibale_platform_is_c2q(void);
 
 #define UFSHC_PHYS          0x1d84000ULL        /* ufshc@1d84000, "ufs_mem", in the phone's Android device tree */
 #define UFSHC_SIZE          0x3000
@@ -699,6 +700,8 @@ hc_put_back(struct hc_put_back_result *r)
 		hc_write(UFSHC_UTRLBA, hc_loader.uefi_lo);
 		hc_write(UFSHC_UTRLBAU, hc_loader.uefi_hi);
 	}
+	/* Hand controller back to UEFI in its original polled state (IE=0, SPI masked). */
+	ufshc_intr_disarm();
 	hc_write(UFSHC_UTRLRSR, 1);
 	restarted = true;
 snapshot:
@@ -811,6 +814,7 @@ ufshc_switch_in(bool prove)
 				*hc_loader.list_in = 1;
 				(*hc_loader.switched_in)++;
 				hc_switch_in_count++;
+				ufshc_intr_arm();
 			}
 		}
 	}
@@ -1081,6 +1085,10 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	PE_parse_boot_argn("ufs_native_spin", &hc_spin_us, sizeof(hc_spin_us));
 	if (hc_spin_us > 5000) {
 		hc_spin_us = 5000;
+	}
+	/* SM8250 ufshc@1d84000 is non-coherent (no dma-coherent in c2q DT); allow ufs_coherent= override. */
+	if (annibale_platform_is_c2q()) {
+		hc_dma_coherent = false;
 	}
 	PE_parse_boot_argn("ufs_coherent", &hc_dma_coherent, sizeof(hc_dma_coherent));
 	if (PE_parse_boot_argn("ufs_bw_idle_timer", &idle_timer, sizeof(idle_timer)) && idle_timer == 1) {

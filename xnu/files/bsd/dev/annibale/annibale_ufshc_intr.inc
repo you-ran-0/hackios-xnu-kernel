@@ -40,6 +40,7 @@
 static uint32_t hc_completion_event;
 static uint32_t hc_watchdog_event;
 static thread_t hc_completion_thread_ref = THREAD_NULL;
+static bool hc_intr_attached;
 #define HC_ASYNC_ERR_LOG_CAP 16u
 static uint32_t hc_async_err_logs;
 
@@ -191,6 +192,10 @@ ufshc_process_completions(void)
 static void
 ufshc_intr(__unused void *context, __unused uint32_t intid)
 {
+	/* Never touch UFSHC_IS while UEFI's transfer list owns the controller (e.g. SM8250 polled UFSDxe). */
+	if (!hc_in) {
+		return;
+	}
 	uint32_t is = hc_read(UFSHC_IS);
 	if (hc_link_probe >= 2 && hc_link_probe <= 5) {
 		is &= ~(UFSHC_IS_UHES | UFSHC_IS_UHXS);
@@ -250,6 +255,32 @@ hc_completion_thread(__unused void *parm, __unused wait_result_t wr)
 	}
 }
 
+static void
+ufshc_intr_arm(void)
+{
+	if (!hc_intr_attached) {
+		return;
+	}
+	/* Configure UTRIACR: threshold 4 completions, 80 us timeout (2 * 40 us ticks) */
+	uint32_t iacr = UTRIACR_IAEN | UTRIACR_IAPWEN | UTRIACR_CTR | UTRIACR_IACTH(4) | UTRIACR_IATOVAL(2);
+	hc_write(UFSHC_UTRIACR, iacr);
+
+	/* Enable interrupts: UTRCE | UE | UTPMS */
+	uint32_t ie = UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS;
+	hc_write(UFSHC_IE, ie);
+	gic_v3_spi_unmask(UFSHC_SPI_INTID);
+}
+
+static void
+ufshc_intr_disarm(void)
+{
+	hc_write(UFSHC_IE, 0);
+	hc_write(UFSHC_UTRIACR, UTRIACR_IAPWEN | UTRIACR_CTR);
+	if (hc_intr_attached) {
+		gic_v3_spi_mask(UFSHC_SPI_INTID);
+	}
+}
+
 static bool
 ufshc_intr_init(void)
 {
@@ -260,31 +291,28 @@ ufshc_intr_init(void)
 	}
 	thread_deallocate(hc_completion_thread_ref);
 
-	/* Configure UTRIACR: threshold 4 completions, 80 us timeout (2 * 40 us ticks) */
-	uint32_t iacr = UTRIACR_IAEN | UTRIACR_IAPWEN | UTRIACR_CTR | UTRIACR_IACTH(4) | UTRIACR_IATOVAL(2);
-	hc_write(UFSHC_UTRIACR, iacr);
-
-	/* Enable interrupts: UTRCE | UE | UTPMS */
-	uint32_t ie = UFSHC_IE_UTRCE | UFSHC_IE_UE | UFSHC_IE_UTPMS;
-	hc_write(UFSHC_IE, ie);
-
-	/* Attach GICv3 SPI interrupt (level-sensitive) */
+	/*
+	 * Attach GICv3 SPI interrupt (level-sensitive) but keep it masked and leave UFSHC_IE/UTRIACR
+	 * untouched until ufshc_switch_in() hands the controller to this kernel's transfer list.
+	 * SM8250 UEFI UFSDxe runs polled with IE=0 and waits on UFSHC_IS during ufs_native_map()'s
+	 * GPT mailbox read; arming IE/ISR early steals IS.UTRCS and stalls UEFI for 20 s.
+	 */
 	if (gic_v3_spi_attach(UFSHC_SPI_INTID, false, ufshc_intr, NULL) != KERN_SUCCESS) {
 		hc_say("ufs: native: warning: failed to attach GICv3 SPI %u\n", UFSHC_SPI_INTID);
 		return false;
 	}
+	gic_v3_spi_mask(UFSHC_SPI_INTID);
+	hc_intr_attached = true;
 
-	hc_say("ufs: native: attached GICv3 SPI %u, IE %08x, UTRIACR %08x (4 completions / 80 us)\n",
-	    UFSHC_SPI_INTID, ie, iacr);
+	hc_say("ufs: native: attached GICv3 SPI %u (armed on transfer list switch-in; 4 completions / 80 us)\n",
+	    UFSHC_SPI_INTID);
 	return true;
 }
 
 static void
 ufshc_intr_quiesce(void)
 {
-	hc_write(UFSHC_IE, 0);
-	hc_write(UFSHC_UTRIACR, UTRIACR_IAPWEN | UTRIACR_CTR);
-	gic_v3_spi_mask(UFSHC_SPI_INTID);
+	ufshc_intr_disarm();
 	thread_wakeup((event_t)&hc_completion_event);
 	thread_wakeup((event_t)&hc_sync_event);
 }
