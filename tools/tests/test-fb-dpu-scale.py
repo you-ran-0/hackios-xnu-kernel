@@ -259,8 +259,8 @@ static void test_guards_and_quiesce(void) {
     dpu_scale_init();
     assert(dpuScale.capable);
 
-    /* Reject upscaling, partial rect, unsupported fourcc, oversized stride */
-    assert(!flip_config_scale(6, 8, 6 * 4, FLIP_FOURCC_BGRA));
+    /* Reject >4x upscaling, partial rect, unsupported fourcc, oversized stride */
+    assert(!flip_config_scale(1, 8, 1 * 4, FLIP_FOURCC_BGRA));
     assert(!flip_config_scale(12, 8, 12 * 4, 0x52474241u)); /* 'RGBA' unsupported */
     assert(!flip_config_scale(12, 8, 1024, FLIP_FOURCC_BGRA)); /* 8*1024 > slot_bytes */
     assert(!flip_dpu_scale_draw(bufB, surf, 12, 8, 12 * 4, FLIP_FOURCC_BGRA,
@@ -369,12 +369,88 @@ static void test_scanout_mode_and_striped_copy(void) {
     printf("  [PASS] live scanout metadata + striped dpu_scale_copy_rows + fallback\n");
 }
 
+static int32_t sext21(uint32_t v) {
+    v &= FLIP_QSEED3_PHASE_INIT_MASK;
+    return (v & (1u << 20)) ? (int32_t)(v | ~FLIP_QSEED3_PHASE_INIT_MASK) : (int32_t)v;
+}
+
+static void test_c2q_upscaling(void) {
+    memset(gMmio, 0, sizeof(gMmio));
+    gWriteCount = 0;
+
+    /* SM8250 Note 20 Ultra boot layout: vig0 + vig1 each 720x3088 -> 1440x3088 */
+    const uint32_t sz_1440_half = (3088u << 16) | 720u;
+    for (unsigned p = 0; p < 2; p++) {
+        uint32_t b = FLIP_MDP + flipPipe[p].base;
+        uint32_t q = b + FLIP_QSEED3_OFFSET;
+        gMmio[(b + FLIP_SSPP_SRC_SIZE) / 4u] = sz_1440_half;
+        gMmio[(b + FLIP_SSPP_SRC_XY) / 4u] = (p == 0) ? 0u : 720u;
+        gMmio[(b + FLIP_SSPP_OUT_SIZE) / 4u] = sz_1440_half;
+        gMmio[(b + FLIP_SSPP_OUT_XY) / 4u] = (p == 0) ? 0u : 720u;
+        gMmio[(b + FLIP_SSPP_YSTRIDE0) / 4u] = 1440u * 4u;
+        gMmio[(b + FLIP_SSPP_SRC_FORMAT) / 4u] = 0x000237ffu;
+        gMmio[(b + FLIP_SSPP_SRC_UNPACK_PATTERN) / 4u] = 0x03020001u;
+        gMmio[(b + FLIP_SSPP_OP_MODE) / 4u] = 0x80000000u;
+        gMmio[(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ) / 4u] = sz_1440_half;
+        gMmio[(b + FLIP_SSPP_SW_PIX_EXT_C1C2_REQ) / 4u] = sz_1440_half;
+        gMmio[(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ) / 4u] = sz_1440_half;
+        gMmio[(q + FLIP_QSEED3_OP_MODE) / 4u] = 0x00004400u;
+    }
+
+    memset(&flip, 0, sizeof(flip));
+    flip.pipes = 0x3u;
+    flip.slot_bytes = FLIP_DPU_SCALE_SLOT_BYTES;
+    flip.rows = 3088u;
+    flip.ready = true;
+
+    gDpuScale = 1;
+    dpu_scale_init();
+    assert(dpuScale.capable);
+    assert(dpuScale.dst_w[0] == 720 && dpuScale.dst_w[1] == 720 && dpuScale.dst_h == 3088);
+
+    const struct { uint32_t w, h, stride, exp_split; } cases[] = {
+        { 1125u, 2436u, 4608u, 562u },  /* 375x812 @3x -> 1440x3088 (1.28x / 1.268x) */
+        {  750u, 1624u, 3072u, 375u },  /* 375x812 @2x -> 1440x3088 (1.92x / 1.901x) */
+        { 1206u, 2622u, 4864u, 603u },  /* 402x874 @3x -> 1440x3088 (1.194x / 1.178x) */
+    };
+    for (unsigned i = 0; i < 3; i++) {
+        uint32_t w = cases[i].w, h = cases[i].h, st = cases[i].stride;
+        assert((uint64_t)h * st <= FLIP_DPU_SCALE_SLOT_BYTES);
+        assert(flip_config_scale(w, h, st, FLIP_FOURCC_BGRA));
+        uint32_t b0 = FLIP_MDP + flipPipe[0].base, q0 = b0 + FLIP_QSEED3_OFFSET;
+        uint32_t b1 = FLIP_MDP + flipPipe[1].base, q1 = b1 + FLIP_QSEED3_OFFSET;
+        uint32_t w0 = flip_rd(b0 + FLIP_SSPP_SRC_SIZE) & 0xffffu;
+        uint32_t w1 = flip_rd(b1 + FLIP_SSPP_SRC_SIZE) & 0xffffu;
+        assert(w0 == cases[i].exp_split && w0 + w1 == w);
+        assert(flip_rd(b1 + FLIP_SSPP_SRC_XY) == w0);
+        int32_t step_h = (int32_t)flip_rd(q0 + FLIP_QSEED3_PHASE_STEP_Y_H);
+        int32_t ix0 = sext21(flip_rd(q0 + FLIP_QSEED3_PHASE_INIT_Y_H));
+        int32_t ix1 = sext21(flip_rd(q1 + FLIP_QSEED3_PHASE_INIT_Y_H));
+        int32_t iy = sext21(flip_rd(q0 + FLIP_QSEED3_PHASE_INIT_Y_V));
+        assert(ix0 >= -(1 << 20) && ix0 < (1 << 20));
+        assert(ix1 >= -(1 << 20) && ix1 < (1 << 20));
+        assert(iy >= -(1 << 20) && iy < (1 << 20));
+        int64_t left_last = (int64_t)ix0 + 719LL * (int64_t)step_h;
+        int64_t right_first = ((int64_t)w0 << 21) + (int64_t)ix1;
+        assert(right_first - left_last == (int64_t)step_h);
+        assert(flip_rd(q0 + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
+        assert(flip_rd(q1 + FLIP_QSEED3_OP_MODE) == 0xa0034401u);
+        assert(flip_config_scale(w, h, st, FLIP_FOURCC_L10R));
+        assert(flip_rd(b0 + FLIP_SSPP_SRC_FORMAT) == 0x000277ffu);
+        assert(flip_rd(q0 + FLIP_QSEED3_OP_MODE) == 0xa0030401u);
+    }
+    assert(!flip_config_scale(359u, 3088u, 359u * 4u, FLIP_FOURCC_BGRA));
+    assert(!flip_config_scale(1440u, 771u, 1440u * 4u, FLIP_FOURCC_BGRA));
+    printf("  [PASS] c2q upscaling (1125x2436, 750x1624, 1206x2622 -> 1440x3088) signed phases & seam\n");
+}
+
 int main(void) {
     test_default_off();
     test_bgra_and_l10r_programming();
     test_guards_and_quiesce();
     test_scanout_mode_and_striped_copy();
-    printf("MiniFramebufferDpuScale host tests: PASS (4/4)\n");
+    test_c2q_upscaling();
+    printf("MiniFramebufferDpuScale host tests: PASS (5/5)\n");
     return 0;
 }
 '''

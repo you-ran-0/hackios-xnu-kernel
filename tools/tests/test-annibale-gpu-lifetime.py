@@ -606,27 +606,30 @@ static void out_of_lock_teardown() {
 }
 static void keep_evict_bounded() {
     reset(); auto c = client(); gGPUKeep = 1;
-    for (unsigned i = 0; i < 32; ++i) {
-        auto *m = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 32);
-        assert(c.keep(m, 0x50000000ull + i * (GPU_KEPT_BYTES / 32), GPU_KEPT_BYTES / 32, 0));
+    /* Fill GPU_KEPT_BYTES across classes (200 MiB class 3 + 312 MiB class 2). */
+    for (unsigned i = 0; i < 10; ++i) {
+        auto *m = new IOBufferMemoryDescriptor(20ull << 20);
+        assert(c.keep(m, 0x10000000ull + i * (20ull << 20), 20ull << 20, 0));
+    }
+    for (unsigned i = 0; i < 78; ++i) {
+        auto *m = new IOBufferMemoryDescriptor(4ull << 20);
+        assert(c.keep(m, 0x50000000ull + i * (4ull << 20), 4ull << 20, 0));
     }
     assert(c.fKeptBytes == GPU_KEPT_BYTES);
     struct gpu_garbage garbage{};
-    auto *big = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
-    /* Replacing 8 entries needs <= 16 evictions -> succeeds and defers releases to garbage. */
-    assert(c.keep(big, 0x90000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
+    auto *big = new IOBufferMemoryDescriptor(32ull << 20);
+    /* Adding 32 MiB class 3 stays within GPU_KEPT_HUGE_MAX_BYTES (232 <= 256 MiB) and evicts <= 16 entries. */
+    assert(c.keep(big, 0x90000000ull, 32ull << 20, 0, &garbage));
     assert(garbage.memory_count == 8 && releases_in_lock == 0);
     gpuGarbageFlush(&garbage);
-    /* Fill pool with many tiny entries plus large entries so > GPU_KEEP_EVICT_MAX evictions would be required. */
+    /* Fill pool with many 4 MiB class 2 entries plus 112 MiB class 3 so > GPU_KEEP_EVICT_MAX evictions are needed. */
     reset(); c = client(); gGPUKeep = 1;
-    for (unsigned i = 0; i < 200; ++i) {
-        auto *m = new IOBufferMemoryDescriptor(PAGE_SIZE);
-        assert(c.keep(m, 0x60000000ull + i * PAGE_SIZE, PAGE_SIZE, 0));
+    for (unsigned i = 0; i < 100; ++i) {
+        auto *m = new IOBufferMemoryDescriptor(4ull << 20);
+        assert(c.keep(m, 0x60000000ull + i * (4ull << 20), 4ull << 20, 0));
     }
-    for (unsigned i = 0; i < 3; ++i) {
-        auto *m = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
-        assert(c.keep(m, 0x70000000ull + i * (GPU_KEPT_BYTES / 4), GPU_KEPT_BYTES / 4, 0));
-    }
+    auto *big_old = new IOBufferMemoryDescriptor(112ull << 20);
+    assert(c.keep(big_old, 0x70000000ull, 112ull << 20, 0));
     auto *giant = new IOBufferMemoryDescriptor(GPU_KEPT_BYTES / 4);
     assert(!c.keep(giant, 0x80000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
     assert(garbage.memory_count == GPU_KEEP_EVICT_MAX && releases_in_lock == 0);
@@ -776,22 +779,23 @@ static void g11_long_submission_progress() {
     IOLockUnlock(gGPULock);
 }
 static void protect_huge_from_bytecap_evict() {
-    static_assert(GPU_KEPT_BYTES == (256ull << 20), "GPU_KEPT_BYTES expected 256 MiB");
+    static_assert(GPU_KEPT_BYTES == (512ull << 20), "GPU_KEPT_BYTES expected 512 MiB");
+    static_assert(GPU_KEPT_HUGE_MAX_BYTES == (256ull << 20), "GPU_KEPT_HUGE_MAX_BYTES expected 256 MiB");
     reset(); auto c = client(); gGPUKeep = 1;
     std::vector<IOMemoryDescriptor *> huge;
-    /* Keep 8 older 28 MiB (class 3, within GPU_KEPT_HUGE_TARGET=16) and 6 newer 4 MiB (class 2). */
+    /* Keep 8 older 28 MiB (class 3 = 224 MiB <= 256 MiB cap) and 70 newer 4 MiB (class 2 = 280 MiB). */
     for (unsigned i = 0; i < 8; ++i) {
         now = 10 + i;
         auto *m = new IOBufferMemoryDescriptor(28ull << 20);
         huge.push_back(m);
         assert(c.keep(m, 0x10000000ull + i * (28ull << 20), 28ull << 20, 0));
     }
-    for (unsigned i = 0; i < 6; ++i) {
+    for (unsigned i = 0; i < 70; ++i) {
         now = 100 + i;
         auto *m = new IOBufferMemoryDescriptor(4ull << 20);
         assert(c.keep(m, 0x30000000ull + i * (4ull << 20), 4ull << 20, 0));
     }
-    assert(c.fKeptBytes == (248ull << 20));
+    assert(c.fKeptBytes == (504ull << 20));
     gGPUStat.evict_bytecap = gGPUStat.evict_entrycap = 0;
     struct gpu_garbage garbage{};
     for (unsigned i = 0; i < 4; ++i) {
@@ -806,28 +810,34 @@ static void protect_huge_from_bytecap_evict() {
     }
     c.clientClose(); c.free();
 
-    /* Over-target class 3 (17 > 16) is trimmed first under byte-cap pressure. */
+    /* Class 3 exceeding GPU_KEPT_HUGE_MAX_BYTES evicts only class 3, never starving < 8 MiB buffers. */
     reset(); c = client(); gGPUKeep = 1;
+    std::vector<IOMemoryDescriptor *> small_kept;
     IOMemoryDescriptor *first_huge = nullptr;
-    for (unsigned i = 0; i < 17; ++i) {
+    for (unsigned i = 0; i < 16; ++i) {
         now = 10 + i;
-        auto *m = new IOBufferMemoryDescriptor(12ull << 20);
-        if (i == 0) first_huge = m;
-        assert(c.keep(m, 0x50000000ull + i * (12ull << 20), 12ull << 20, 0));
+        auto *m = new IOBufferMemoryDescriptor(1u << 20);
+        small_kept.push_back(m);
+        assert(c.keep(m, 0x48000000ull + i * (1u << 20), 1u << 20, 0));
     }
-    for (unsigned i = 0; i < 12; ++i) {
+    for (unsigned i = 0; i < 10; ++i) {
         now = 50 + i;
-        auto *m = new IOBufferMemoryDescriptor(4ull << 20);
-        assert(c.keep(m, 0x70000000ull + i * (4ull << 20), 4ull << 20, 0));
+        auto *m = new IOBufferMemoryDescriptor(24ull << 20);
+        if (i == 0) first_huge = m;
+        assert(c.keep(m, 0x50000000ull + i * (24ull << 20), 24ull << 20, 0));
     }
+    gGPUStat.evict_bytecap = gGPUStat.evict_entrycap = 0;
     now = 100;
-    auto *push = new IOBufferMemoryDescriptor(6ull << 20);
-    assert(c.keep(push, 0x90000000ull, 6ull << 20, 0, &garbage));
+    auto *extra_huge = new IOBufferMemoryDescriptor(24ull << 20);
+    assert(c.keep(extra_huge, 0x90000000ull, 24ull << 20, 0, &garbage));
     gpuGarbageFlush(&garbage);
     assert(first_huge->freed && gGPUStat.evict_bytecap == 1 && gGPUStat.evict_entrycap == 0);
+    for (auto *m : small_kept) {
+        assert(!m->freed);
+    }
     c.clientClose(); c.free();
 
-    /* When only class 3 exists, byte-cap pressure for < 8 MiB falls back to global oldest. */
+    /* When only class 3 exists, byte-cap pressure beyond 256 MiB evicts oldest class 3. */
     reset(); c = client(); gGPUKeep = 1;
     IOMemoryDescriptor *only_oldest = nullptr;
     for (unsigned i = 0; i < 8; ++i) {
@@ -837,10 +847,10 @@ static void protect_huge_from_bytecap_evict() {
         assert(c.keep(m, 0xa0000000ull + i * (32ull << 20), 32ull << 20, 0));
     }
     now = 100;
-    auto *small = new IOBufferMemoryDescriptor(4ull << 20);
-    assert(c.keep(small, 0xe0000000ull, 4ull << 20, 0, &garbage));
+    auto *one_more = new IOBufferMemoryDescriptor(16ull << 20);
+    assert(c.keep(one_more, 0xe0000000ull, 16ull << 20, 0, &garbage));
     gpuGarbageFlush(&garbage);
-    assert(only_oldest->freed && c.fKeptBytes == (228ull << 20) && gGPUStat.evict_bytecap == 1);
+    assert(only_oldest->freed && c.fKeptBytes == (240ull << 20) && gGPUStat.evict_bytecap == 1);
     c.clientClose(); c.free();
 }
 static bool listed(const AnnibaleGPUUserClient *c) {

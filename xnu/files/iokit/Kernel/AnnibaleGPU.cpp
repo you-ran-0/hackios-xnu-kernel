@@ -817,8 +817,8 @@ struct gpu_queue {
 	int32_t                         slot;
 };
 #define GPU_KEPT_SMALL_TARGET   320             /* soft share when full: sizes under 64 KB are most gemNew requests */
-#define GPU_KEPT_MEDIUM_TARGET  128             /* 64 KB to 1 MB */
-#define GPU_KEPT_LARGE_TARGET   48              /* 1 MB to 8 MB */
+#define GPU_KEPT_MEDIUM_TARGET  192             /* 64 KB to 1 MB */
+#define GPU_KEPT_LARGE_TARGET   96              /* 1 MB to 8 MB */
 #define GPU_KEPT_HUGE_TARGET    16              /* 8 MB and up: few requests, but costly to make again */
 #define GPU_KEPT                (GPU_KEPT_SMALL_TARGET + GPU_KEPT_MEDIUM_TARGET + GPU_KEPT_LARGE_TARGET + GPU_KEPT_HUGE_TARGET)
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */

@@ -182,7 +182,7 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
 		return false;
 	}
-	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
+	if (src_w * 4u < dst_w || src_h * 4u < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
 		return false;
 	}
 	if (stride < src_w * 4u || (stride & 3u) != 0) {
@@ -191,11 +191,21 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 
 	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
-	int64_t init_x0 = (int64_t) (step_h - FLIP_QSEED3_PHASE_UNIT) / 2;
-	int64_t init_y = (int64_t) (step_v - FLIP_QSEED3_PHASE_UNIT) / 2;
+	/* Cast operands before subtracting so upscaling (step < 1.0) produces negative signed phases. */
+	int64_t init_x0 = ((int64_t) step_h - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
+	int64_t init_y = ((int64_t) step_v - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
+	if (seam_pos <= 0) {
+		return false;
+	}
 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
+
+	/* Keep signed 21-bit PHASE_INIT within [-0.5, +0.5) so bit 20 never flips sign on upscaling. */
+	if (init_x1 >= (int64_t) (FLIP_QSEED3_PHASE_UNIT >> 1)) {
+		split_x++;
+		init_x1 -= (int64_t) FLIP_QSEED3_PHASE_UNIT;
+	}
 
 	if (split_x == 0 || split_x >= src_w) {
 		return false;

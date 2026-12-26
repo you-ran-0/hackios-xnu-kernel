@@ -606,7 +606,8 @@ AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbag
 	return true;
 }
 
-#define GPU_KEPT_BYTES          (256ull << 20)
+#define GPU_KEPT_BYTES          (512ull << 20)
+#define GPU_KEPT_HUGE_MAX_BYTES (GPU_KEPT_BYTES / 2)    /* cap class 3 (>= 8 MiB) so >= 256 MiB stays free for classes 0..2 */
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_BUCKET_TO           (256u << 10)    /* smaller sizes are made in power-of-two buckets, this one and up exact */
 
@@ -626,6 +627,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
     struct gpu_garbage * garbage)
 {
 	struct gpu_kept * place = NULL;
+	uint32_t newClass = gpuKeptClass(size);
 
 	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
 		return false;
@@ -634,6 +636,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 		struct gpu_kept * oldest = NULL;
 		struct gpu_kept * oldest_by_class[4] = { NULL, NULL, NULL, NULL };
 		uint32_t count[4] = { 0, 0, 0, 0 };
+		uint64_t hugeBytes = 0;
 
 		place = NULL;
 		for (uint32_t i = 0; i < GPU_KEPT; i++) {
@@ -647,11 +650,16 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 			uint32_t keptClass = gpuKeptClass(fKept[i].size);
 
 			count[keptClass]++;
+			if (keptClass == 3) {
+				hugeBytes += fKept[i].size;
+			}
 			if (oldest_by_class[keptClass] == NULL || fKept[i].since < oldest_by_class[keptClass]->since) {
 				oldest_by_class[keptClass] = &fKept[i];
 			}
 		}
-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+		bool hugeOver = (newClass == 3 && hugeBytes + size > GPU_KEPT_HUGE_MAX_BYTES);
+
+		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES && !hugeOver) {
 			break;
 		}
 		if (garbage != NULL && evicts >= GPU_KEEP_EVICT_MAX) {
@@ -660,26 +668,29 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 		struct gpu_kept * victim = NULL;
 
 		/*
-		 * Entry slots are shared in soft proportions when full, and byte-cap pressure protects
-		 * class 3 (>= 8 MiB) from being flushed to zero by smaller allocations. First evict the
-		 * oldest entry from any class above its soft target; if every class is within target,
-		 * entry-cap pressure evicts from the new entry's class and byte-cap pressure for < 8 MiB
-		 * entries restricts eviction to classes 0..2 before falling back to global oldest.
+		 * Class 3 (>= 8 MiB) is capped at GPU_KEPT_HUGE_MAX_BYTES so huge textures can never
+		 * starve smaller buffers out of the pool; when class 3 exceeds its cap, evict only the
+		 * oldest class 3 entry. Otherwise, entry slots are shared in soft proportions when full,
+		 * and byte-cap pressure protects class 3 from being flushed to zero by smaller buffers.
 		 */
-		for (uint32_t keptClass = 0; keptClass < 4; keptClass++) {
-			if (count[keptClass] > gGPUKeptTarget[keptClass] && oldest_by_class[keptClass] != NULL &&
-			    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
-				victim = oldest_by_class[keptClass];
+		if (hugeOver) {
+			victim = oldest_by_class[3];
+		} else {
+			for (uint32_t keptClass = 0; keptClass < 4; keptClass++) {
+				if (count[keptClass] > gGPUKeptTarget[keptClass] && oldest_by_class[keptClass] != NULL &&
+				    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
+					victim = oldest_by_class[keptClass];
+				}
 			}
-		}
-		if (victim == NULL) {
-			if (place == NULL) {
-				victim = oldest_by_class[gpuKeptClass(size)];
-			} else if (gpuKeptClass(size) < 3) {
-				for (uint32_t keptClass = 0; keptClass < 3; keptClass++) {
-					if (oldest_by_class[keptClass] != NULL &&
-					    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
-						victim = oldest_by_class[keptClass];
+			if (victim == NULL) {
+				if (place == NULL) {
+					victim = oldest_by_class[newClass];
+				} else if (newClass < 3) {
+					for (uint32_t keptClass = 0; keptClass < 3; keptClass++) {
+						if (oldest_by_class[keptClass] != NULL &&
+						    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
+							victim = oldest_by_class[keptClass];
+						}
 					}
 				}
 			}
