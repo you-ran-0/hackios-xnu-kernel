@@ -28,6 +28,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_line(const char *line);
+extern void loader_log_line_sync(const char *line);
+extern void hv_wdt_pet_NOW(void);
 extern void annibale_spmi_lock(void);
 extern void annibale_spmi_unlock(void);
 extern bool disable_serial_output;
@@ -68,6 +70,9 @@ c2q_wr(vm_offset_t address, uint32_t value)
 #define C2Q_ARB_CORE_SIZE       0x00002000UL
 #define C2Q_ARB_CNFG_PHYS       0x0c40a000UL
 #define C2Q_ARB_CNFG_SIZE       0x00026000UL
+#define C2Q_ARB_CHNLS_PHYS      0x0c600000UL
+#define C2Q_ARB_CHNL_STRIDE     0x00010000UL
+#define C2Q_ARB_CHNL_PAGE       0x00001000UL
 #define C2Q_ARB_OBSRV_PHYS      0x0e600000UL
 #define C2Q_ARB_OBSRV_SIZE      0x00100000UL
 
@@ -83,6 +88,7 @@ c2q_wr(vm_offset_t address, uint32_t value)
 
 #define C2Q_CH_CMD              0x00UL
 #define C2Q_CH_STATUS           0x08UL
+#define C2Q_CH_WDATA0           0x10UL
 #define C2Q_CH_RDATA0           0x18UL
 #define C2Q_CH_RDATA1           0x1cUL
 #define C2Q_STATUS_DONE         0x1u
@@ -91,9 +97,20 @@ c2q_wr(vm_offset_t address, uint32_t value)
 #define C2Q_STATUS_DROPPED      0x8u
 #define C2Q_CMD_OPC(opc)        ((uint32_t)(opc) << 27)
 #define C2Q_CMD_REG(reg)        (((uint32_t)(reg) & 0xffu) << 4)
+#define C2Q_OPC_EXT_WRITEL      0u
 #define C2Q_OPC_EXT_READL       1u
 #define C2Q_OPC_EXT_READ        13u
 #define C2Q_READ_TIMEOUT_US     2000u
+
+/* SM8250 shutdown / restart reason registers (verified from live.dtb & qcom-pon.c) */
+#define C2Q_IMEM_RR_PHYS        0x146bf000UL
+#define C2Q_IMEM_RR_OFF         0x65cu
+#define C2Q_PSHOLD_PHYS         0x0c264000UL
+#define C2Q_PON_PS_HOLD_CTL     0x5au
+#define C2Q_PON_PS_HOLD_CTL2    0x5bu
+#define C2Q_PON_RESET_SHUTDOWN  0x04u
+#define C2Q_PON_S2_RESET_EN     0x80u
+#define C2Q_PSCI_SYSTEM_OFF     0x84000008ULL
 
 /* PMIC peripheral registers */
 #define C2Q_REG_TYPE            0x04u
@@ -121,6 +138,9 @@ c2q_wr(vm_offset_t address, uint32_t value)
 #define C2Q_MINUTE_TICKS        (60u * 1000u / C2Q_POLL_MS)
 
 static vm_offset_t c2q_arb_core, c2q_arb_cnfg, c2q_arb_obsrvr;
+static vm_offset_t c2q_imem_rr, c2q_pshold, c2q_pon_wr_ch;
+static uint32_t c2q_real_poweroff = 1u;
+static uint8_t c2q_pon_ctl2_saved;
 
 struct c2q_spmi_periph {
 	const char *name;
@@ -132,6 +152,7 @@ struct c2q_spmi_periph {
 };
 
 static struct c2q_spmi_periph c2q_pon = { .name = "PM8150 PON", .ppid = 0x008u, .function = 0x08u };
+static struct c2q_spmi_periph c2q_pon_b = { .name = "PM8150B PON", .ppid = 0x208u, .function = 0x08u };
 static struct c2q_spmi_periph c2q_vol_pin = { .name = "PM8150L GPIO3", .ppid = 0x4c2u, .function = 0xc2u };
 
 static struct {
@@ -250,6 +271,133 @@ c2q_identify(const struct c2q_spmi_periph *p, uint8_t type, uint8_t sub_min, uin
 		return false;
 	}
 	return true;
+}
+
+static void
+c2q_delay_us_poll(uint32_t us)
+{
+	uint64_t freq = 0, start = 0, now = 0, ticks;
+
+	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+	if (freq == 0u) {
+		freq = 19200000ULL;
+	}
+	ticks = (freq * (uint64_t)us) / 1000000ULL;
+	__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
+	do {
+		__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+	} while (now - start < ticks);
+}
+
+static uint32_t
+c2q_spmi_write_byte_poll(vm_offset_t wr_ch, uint8_t reg, uint8_t value)
+{
+	uint64_t freq = 0, start = 0, now = 0, limit;
+	uint32_t status = 0;
+
+	__asm__ volatile ("mrs %0, cntfrq_el0" : "=r" (freq));
+	if (freq == 0u) {
+		freq = 19200000ULL;
+	}
+	limit = (freq * C2Q_READ_TIMEOUT_US) / 1000000ULL;
+	c2q_wr(wr_ch + C2Q_CH_WDATA0, value);
+	c2q_wr(wr_ch + C2Q_CH_CMD, C2Q_CMD_OPC(C2Q_OPC_EXT_WRITEL) | C2Q_CMD_REG(reg));
+	__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (start));
+	do {
+		status = c2q_rd(wr_ch + C2Q_CH_STATUS);
+		__asm__ volatile ("mrs %0, cntpct_el0" : "=r" (now));
+	} while (!(status & C2Q_STATUS_DONE) && now - start < limit);
+	return status;
+}
+
+static void
+c2q_poweroff_prepare(void)
+{
+	uint8_t ctl = 0, ctl2 = 0, b_sts = 0, b_ctl = 0, b_ctl2 = 0;
+	uint32_t rr = 0;
+
+	c2q_imem_rr = ml_io_map(C2Q_IMEM_RR_PHYS, 0x1000UL);
+	c2q_pshold = ml_io_map(C2Q_PSHOLD_PHYS, 0x1000UL);
+	if (c2q_imem_rr != 0) {
+		rr = c2q_rd(c2q_imem_rr + C2Q_IMEM_RR_OFF);
+	}
+	if (c2q_pon.found) {
+		(void)c2q_spmi_read(&c2q_pon, C2Q_PON_PS_HOLD_CTL, &ctl, 1u);
+		if (c2q_spmi_read(&c2q_pon, C2Q_PON_PS_HOLD_CTL2, &ctl2, 1u) == NULL) {
+			c2q_pon_ctl2_saved = ctl2;
+		}
+		if (c2q_pon.owner == C2Q_ARB_EE) {
+			c2q_pon_wr_ch = ml_io_map(C2Q_ARB_CHNLS_PHYS + C2Q_ARB_CHNL_STRIDE * c2q_pon.channel,
+			    C2Q_ARB_CHNL_PAGE);
+		}
+	}
+	if (c2q_pon_b.found && c2q_pon_b.exact) {
+		(void)c2q_spmi_read(&c2q_pon_b, 0x08u, &b_sts, 1u);
+		(void)c2q_spmi_read(&c2q_pon_b, C2Q_PON_PS_HOLD_CTL, &b_ctl, 1u);
+		(void)c2q_spmi_read(&c2q_pon_b, C2Q_PON_PS_HOLD_CTL2, &b_ctl2, 1u);
+	}
+	c2q_btn_say("c2q_poweroff: armed=%u imem_rr=%#x pshold_map=%u pon_ch=%u owner=%u wr_map=%u ctl=%#x ctl2=%#x pm8150b=%u(0x8=%#x ctl=%#x ctl2=%#x)\n",
+	    c2q_real_poweroff != 0u ? 1u : 0u, rr, c2q_pshold != 0 ? 1u : 0u,
+	    c2q_pon.channel, c2q_pon.owner, c2q_pon_wr_ch != 0 ? 1u : 0u, ctl, ctl2,
+	    c2q_pon_b.exact ? 1u : 0u, b_sts, b_ctl, b_ctl2);
+}
+
+bool c2q_poweroff_armed(void);
+void c2q_poweroff_hw(void);
+
+bool
+c2q_poweroff_armed(void)
+{
+	return annibale_platform_is_c2q() && c2q_real_poweroff != 0u;
+}
+
+void
+c2q_poweroff_hw(void)
+{
+	char line[192];
+	uint32_t old_rr = 0, s0 = 0, s1 = 0, s2 = 0;
+	uint8_t base_ctl2 = (uint8_t)(c2q_pon_ctl2_saved & ~C2Q_PON_S2_RESET_EN);
+
+	if (c2q_imem_rr != 0) {
+		old_rr = c2q_rd(c2q_imem_rr + C2Q_IMEM_RR_OFF);
+		c2q_wr(c2q_imem_rr + C2Q_IMEM_RR_OFF, 0u);
+		__builtin_arm_dsb(0xf);
+	}
+	if (c2q_pon_wr_ch != 0) {
+		s0 = c2q_spmi_write_byte_poll(c2q_pon_wr_ch, C2Q_PON_PS_HOLD_CTL2, base_ctl2);
+		c2q_delay_us_poll(1000u);
+		s1 = c2q_spmi_write_byte_poll(c2q_pon_wr_ch, C2Q_PON_PS_HOLD_CTL, C2Q_PON_RESET_SHUTDOWN);
+		c2q_delay_us_poll(1000u);
+		s2 = c2q_spmi_write_byte_poll(c2q_pon_wr_ch, C2Q_PON_PS_HOLD_CTL2,
+		    (uint8_t)(base_ctl2 | C2Q_PON_S2_RESET_EN));
+		c2q_delay_us_poll(1000u);
+	}
+	snprintf(line, sizeof(line),
+	    "c2q_poweroff: rr %#x->0 pon_wr=%u st=%#x/%#x/%#x calling PSCI_SYSTEM_OFF\n",
+	    old_rr, c2q_pon_wr_ch != 0 ? 1u : 0u, s0, s1, s2);
+	loader_log_line_sync(line);
+	hv_wdt_pet_NOW();
+
+	register uint64_t x0 __asm__("x0") = C2Q_PSCI_SYSTEM_OFF;
+	register uint64_t x1 __asm__("x1") = 0;
+	register uint64_t x2 __asm__("x2") = 0;
+	register uint64_t x3 __asm__("x3") = 0;
+	__asm__ volatile ("smc #0" : "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3) : :
+	    "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+	    "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+
+	snprintf(line, sizeof(line),
+	    "c2q_poweroff: PSCI_SYSTEM_OFF returned %lld; pulling PS_HOLD low and halting\n",
+	    (long long)(int64_t)x0);
+	loader_log_line_sync(line);
+	if (c2q_pshold != 0) {
+		c2q_wr(c2q_pshold, 0u);
+		__builtin_arm_dsb(0xf);
+		c2q_delay_us_poll(100000u);
+	}
+	for (;;) {
+		__asm__ volatile ("wfe");
+	}
 }
 
 static void
@@ -393,6 +541,7 @@ c2q_buttons_thread(void *parameter, wait_result_t result __unused)
 	}
 
 	c2q_find_channel(&c2q_pon, channels);
+	c2q_find_channel(&c2q_pon_b, channels);
 	c2q_find_channel(&c2q_vol_pin, channels);
 	if (steps < 3u) {
 		thread_terminate(current_thread());
@@ -401,6 +550,7 @@ c2q_buttons_thread(void *parameter, wait_result_t result __unused)
 
 	pon_ok = c2q_identify(&c2q_pon, C2Q_PON_TYPE, C2Q_PON_SUBTYPE_MIN, C2Q_PON_SUBTYPE_MAX);
 	pin_ok = c2q_identify(&c2q_vol_pin, C2Q_GPIO_TYPE, C2Q_GPIO_SUBTYPE_MIN, C2Q_GPIO_SUBTYPE_MAX);
+	c2q_poweroff_prepare();
 	if (steps < 4u) {
 		thread_terminate(current_thread());
 		return;
@@ -457,6 +607,7 @@ c2q_buttons_init(void)
 	if (!annibale_platform_is_c2q()) {
 		return;
 	}
+	(void)PE_parse_boot_argn("c2q_real_poweroff", &c2q_real_poweroff, sizeof(c2q_real_poweroff));
 	if (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled)) || enabled == 0u) {
 		return;
 	}

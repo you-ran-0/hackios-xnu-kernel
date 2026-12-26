@@ -289,24 +289,49 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 }
 
 /* the speakers' volume, as iOS sets it (sys/annibale_audio.h): kept for the sink's driver to look at */
-static uint32_t volume_below, volume_generation;
+#define ANNIBALE_AUDIO_SET_ROUTE_LEGACY _IOW('r', 2, uint32_t)
+
+static uint32_t volume_below, volume_generation, route_seen, route_last;
 static bool volume_muted;
 
 static int
-audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, __unused struct proc *p)
+audio_ioctl(__unused dev_t dev, u_long command, caddr_t data, __unused int flags, struct proc *p)
 {
-	const struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;
+	char who[32];
 
+	if (command == ANNIBALE_AUDIO_SET_ROUTE_LEGACY) {
+		uint32_t route = *(const uint32_t *)(const void *)data;
+		bool tell = false;
+
+		lck_mtx_lock(&audio_lock);
+		if (route_seen < 4 || route != route_last) {
+			route_last = route;
+			route_seen++;
+			tell = true;
+		}
+		lck_mtx_unlock(&audio_lock);
+		if (tell) {
+			who[0] = '\0';
+			proc_selfname(who, (int)sizeof(who));
+			printf("annibale-audio: legacy route %u from %s[%d] (accepted, no hw codec on c2q)\n",
+			    route, who, p ? proc_pid(p) : 0);
+		}
+		return 0;
+	}
 	if (command != ANNIBALE_AUDIO_SET_VOLUME) {
 		return ENOTTY;
 	}
+	const struct annibale_audio_volume *volume = (const struct annibale_audio_volume *)(const void *)data;
 	lck_mtx_lock(&audio_lock);
 	volume_below = volume->below;
 	volume_muted = volume->muted != 0;
 	volume_generation++;
 	lck_mtx_unlock(&audio_lock);
-	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest\n", volume->muted ? "muted; " : "", volume->below / 8,
-	    volume->below % 8 * 125);
+	who[0] = '\0';
+	proc_selfname(who, (int)sizeof(who));
+	printf("annibale-audio: the volume: %s%u.%03u dB under the loudest (by %s[%d])\n",
+	    volume->muted ? "muted; " : "", volume->below / 8, volume->below % 8 * 125,
+	    who, p ? proc_pid(p) : 0);
 	return 0;
 }
 

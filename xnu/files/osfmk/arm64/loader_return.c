@@ -65,6 +65,8 @@ extern void annibale_modem_stop(void);
 extern bool annibale_modem_return_quiesce(void);
 extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
 extern void MiniIOMobileFramebufferPowerOff(void);
+extern bool c2q_poweroff_armed(void);               /* bsd/dev/annibale/c2q_buttons.c */
+extern void c2q_poweroff_hw(void);
 boolean_t annibale_halting_poweroff = FALSE;
 extern bool annibale_ufs_quiesce(void);
 extern void annibale_var_save_on_return(void);   /* bsd/dev/annibale_ufs.c: the data volume into the flash */
@@ -858,6 +860,9 @@ loader_return(void)
 	}
 
 	hv_wdt_pet_NOW();
+	if (annibale_halting_poweroff && cpus_stopped && ufs_quiesced && c2q_poweroff_armed()) {
+		c2q_poweroff_hw();
+	}
 	/* reason 3 keeps loader memory held even if every kernel CPU is off. */
 	uint64_t held_device = !iris_quiesced ? 9 : !cam_quiesced ? 10 : !modem_quiesced ? 4 : !its_quiesced ? 11 :
 	    !display_quiesced ? 12 : !ufs_quiesced ? 13 : 0;

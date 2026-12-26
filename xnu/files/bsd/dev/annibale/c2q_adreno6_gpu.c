@@ -22,6 +22,8 @@ extern void gic_v3_spi_mask(uint32_t intid);
 #define C2Q_GPU_IRQ_FLOOD               20000u
 
 #define C2Q_MAX_FREE_RANGES             8192u
+#define C2Q_BIG_VA_THRESHOLD            (4ULL * 1024ULL * 1024ULL)
+#define C2Q_UNMAP_RING                  16u
 #define C2Q_FENCE_MASK                  0x07ffffffu /* keep AnnibaleGPUWait stallSlot == 0 */
 #define C2Q_MAX_SUBMIT_IBS              128u
 #define C2Q_PKT_BUF_MAX                 544u
@@ -29,6 +31,13 @@ extern void gic_v3_spi_mask(uint32_t intid);
 struct c2q_va_range {
 	uint64_t start;
 	uint64_t end;
+};
+
+struct c2q_unmap_rec {
+	uint64_t addr;
+	uint64_t size;
+	uint32_t last;
+	uint32_t ret;
 };
 
 static LCK_GRP_DECLARE(c2q_a650_lck_grp, "c2q-a650");
@@ -51,6 +60,8 @@ static uint32_t g_live_bos;
 static uint64_t g_lost_bytes;
 static uint32_t g_refused;
 static unsigned g_max_holes;
+static struct c2q_unmap_rec g_unmap_ring[C2Q_UNMAP_RING];
+static uint32_t g_unmap_seq;
 static uint64_t g_l2_dirty[C2Q_L2_CACHE_SLOTS / 64u];
 
 static volatile uint32_t *g_fence_va;
@@ -147,11 +158,39 @@ c2q_check_hw_healthy(struct c2q_a650_ctx *c)
 			uint64_t cb0_far = (uint64_t)g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FAR_LO) |
 			    ((uint64_t)g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FAR_HI) << 32);
 			uint32_t cb0_fsynr = g_rd(c->smmu, cb0_base + C2Q_SMMU_CB_FSYNR0);
+			uint64_t page = cb0_far & ~(uint64_t)(C2Q_SMMU_GRANULE - 1u);
+			uint64_t *pp = (page >= C2Q_SMMU_GRANULE) ? c2q_a650_pt_entry(&c->gpu_sp, page - C2Q_SMMU_GRANULE) : NULL;
+			uint64_t *pc = c2q_a650_pt_entry(&c->gpu_sp, page);
+			uint64_t *pn = c2q_a650_pt_entry(&c->gpu_sp, page + C2Q_SMMU_GRANULE);
+			const struct c2q_unmap_rec *hit = NULL;
+			for (uint32_t k = 0; k < C2Q_UNMAP_RING; k++) {
+				const struct c2q_unmap_rec *r = &g_unmap_ring[(g_unmap_seq - 1u - k) & (C2Q_UNMAP_RING - 1u)];
+				if (r->size != 0 && cb0_far >= r->addr && cb0_far < r->addr + r->size + C2Q_SMMU_GRANULE) {
+					hit = r;
+					break;
+				}
+			}
 			char diag[320];
-			snprintf(diag, sizeof(diag),
-			    "SMMU fault cb0=%#x far=%#llx fsynr=%#x cb2=%#x sgfsr=%#x last=%u ret=%u",
-			    cb0_fsr, (unsigned long long)cb0_far, cb0_fsynr, cb2_fsr, sgfsr,
-			    g_last_fence, __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED));
+			if (hit) {
+				snprintf(diag, sizeof(diag),
+				    "SMMU fault cb0=%#x far=%#llx fsynr=%#x last=%u ret=%u pte=%#llx/%#llx/%#llx u=%#llx+%#llx@%u/%u",
+				    cb0_fsr, (unsigned long long)cb0_far, cb0_fsynr,
+				    g_last_fence, __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED),
+				    (unsigned long long)(pp ? *pp : 0xdeadULL),
+				    (unsigned long long)(pc ? *pc : 0xdeadULL),
+				    (unsigned long long)(pn ? *pn : 0xdeadULL),
+				    (unsigned long long)hit->addr, (unsigned long long)hit->size,
+				    hit->last, hit->ret);
+			} else {
+				snprintf(diag, sizeof(diag),
+				    "SMMU fault cb0=%#x far=%#llx fsynr=%#x cb2=%#x sgfsr=%#x last=%u ret=%u pte=%#llx/%#llx/%#llx holes=%u",
+				    cb0_fsr, (unsigned long long)cb0_far, cb0_fsynr, cb2_fsr, sgfsr,
+				    g_last_fence, __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED),
+				    (unsigned long long)(pp ? *pp : 0xdeadULL),
+				    (unsigned long long)(pc ? *pc : 0xdeadULL),
+				    (unsigned long long)(pn ? *pn : 0xdeadULL),
+				    g_free_cnt);
+			}
 			c2q_latch_stop_diag(diag);
 			c2q_gpu_say("c2q_adreno6: runtime %s\n", diag);
 			c2q_a650_smmu_dump_fault(c, &c->gpu_sp);
@@ -230,6 +269,8 @@ c2q_gpu_backend_start(struct c2q_a650_ctx *c)
 	g_live_bos = 0;
 	g_lost_bytes = 0;
 	g_refused = 0;
+	memset(g_unmap_ring, 0, sizeof(g_unmap_ring));
+	g_unmap_seq = 0;
 	memset(g_l2_dirty, 0, sizeof(g_l2_dirty));
 
 	g_last_fence = 0;
@@ -316,7 +357,16 @@ c2q_gpu_parameter(uint32_t which, uint64_t *value)
 static uint64_t
 c2q_carve_va(uint64_t span)
 {
-	/* First-fit keeps small buffers packed low, preserving a large contiguous tail. */
+	/* Segregated carving: small (<4 MiB) bottom-up, large (>=4 MiB) top-down
+	 * so thousands of small holes never fragment 12-24 MiB display targets. */
+	if (span >= C2Q_BIG_VA_THRESHOLD) {
+		for (int32_t i = (int32_t)g_free_cnt - 1; i >= 0; i--) {
+			if (g_free[i].end - g_free[i].start >= span) {
+				return g_free[i].end - span;
+			}
+		}
+		return 0;
+	}
 	for (uint32_t i = 0; i < g_free_cnt; i++) {
 		if (g_free[i].end - g_free[i].start >= span) {
 			return g_free[i].start;
@@ -520,6 +570,11 @@ c2q_gpu_unmap(uint64_t address, uint64_t size)
 		c2q_mark_l2_dirty(address + off);
 	}
 	c2q_flush_dirty_l2(g_c2q);
+	struct c2q_unmap_rec *rec = &g_unmap_ring[g_unmap_seq++ & (C2Q_UNMAP_RING - 1u)];
+	rec->addr = address;
+	rec->size = size;
+	rec->last = __atomic_load_n(&g_last_fence, __ATOMIC_RELAXED);
+	rec->ret = __atomic_load_n(&g_retired_fence, __ATOMIC_RELAXED);
 	return c2q_a650_smmu_tlb_inval_range(g_c2q, &g_c2q->gpu_sp, address, size);
 }
 

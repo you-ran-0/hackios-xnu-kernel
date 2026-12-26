@@ -30,6 +30,7 @@ static void dpu_scale_report_scanout(uint64_t pa);
 
 static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
 static TUNABLE(uint32_t, gAutoRefresh, "fb_autorefresh", 1);
+static TUNABLE(uint32_t, gFhd120, "fb_fhd120", 0);
 /* fb_idle_probe=1 exposes readback, 2 permits manual pauses, and 3 follows screen power requests. */
 static TUNABLE(uint32_t, gFBIdleProbe, "fb_idle_probe", 0);
 static uint32_t gFBIdleProbeIntf;
@@ -467,6 +468,54 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 			    flip.intf, ar, want, flip_rd(base + FLIP_INTF_AUTOREFRESH), f1 - f0);
 		}
 	}
+	if (annibale_platform_is_c2q() && gFhd120 >= 1 && flip.intf >= 1 && flip.intf <= 2) {
+		c2q_fhd120_probe();
+	}
+}
+
+static void
+c2q_fhd120_probe(void)
+{
+	vm_offset_t dsi = ml_io_map(0x0ae94000UL, 0x400UL);
+	uint32_t ctl = FLIP_CTL(flip.ctl);
+	uint32_t i1 = FLIP_INTF(flip.intf);
+	uint32_t f0 = flip_rd(i1 + FLIP_INTF_FRAME_COUNT);
+
+	IOSleep(100);
+	uint32_t df = flip_rd(i1 + FLIP_INTF_FRAME_COUNT) - f0;
+	if (dsi != 0) {
+		volatile uint32_t *r = (volatile uint32_t *)dsi;
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0 ver=%08x ctrl=%08x sts=%08x fifo=%08x dma=%08x "
+		    "off=%08x len=%08x ack=%08x trig=%08x int=%08x clk=%08x tpg=%08x r390=%08x\n",
+		    r[0x000 / 4], r[0x004 / 4], r[0x008 / 4], r[0x00c / 4], r[0x03c / 4],
+		    r[0x048 / 4], r[0x04c / 4], r[0x068 / 4], r[0x084 / 4], r[0x110 / 4],
+		    r[0x118 / 4], r[0x15c / 4], r[0x390 / 4]);
+	} else {
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: cannot map DSI0 0x0ae94000\n");
+	}
+	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: ctl%u top=%08x flush=%08x e0..fc=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+	    flip.ctl, flip_rd(ctl + FLIP_CTL_TOP), flip_rd(ctl + FLIP_CTL_FLUSH),
+	    flip_rd(ctl + 0xe0), flip_rd(ctl + 0xe4), flip_rd(ctl + 0xe8), flip_rd(ctl + 0xec),
+	    flip_rd(ctl + 0xf0), flip_rd(ctl + 0xf4), flip_rd(ctl + 0xf8), flip_rd(ctl + 0xfc));
+	for (unsigned d = 0; d < 2; d++) {
+		uint32_t db = FLIP_MDP + 0x80000u + 0x400u * d;
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: dsc%u cm=%08x enc=%08x pic=%08x sl=%08x ch=%08x dly=%08x "
+		    "si=%08x dec=%08x inc=%08x fl=%08x bpg=%08x off=%08x\n",
+		    d, flip_rd(db + 0x00), flip_rd(db + 0x04), flip_rd(db + 0x08), flip_rd(db + 0x0c),
+		    flip_rd(db + 0x10), flip_rd(db + 0x14), flip_rd(db + 0x18), flip_rd(db + 0x1c),
+		    flip_rd(db + 0x20), flip_rd(db + 0x24), flip_rd(db + 0x28), flip_rd(db + 0x2c));
+	}
+	for (unsigned p = 0; p < 2; p++) {
+		uint32_t pb = FLIP_MDP + 0x70000u + 0x800u * p;
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: pp%u r0=%08x r4=%08x r8=%08x r10=%08x r1c=%08x r30=%08x r1c0=%08x\n",
+		    p, flip_rd(pb + 0x00), flip_rd(pb + 0x04), flip_rd(pb + 0x08),
+		    flip_rd(pb + 0x10), flip_rd(pb + 0x1c), flip_rd(pb + 0x30), flip_rd(pb + 0x1c0));
+	}
+	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: intf%u en=%08x cfg=%08x hs=%08x vp=%08x vpw=%08x vs=%08x ve=%08x "
+	    "hctl=%08x ar=%08x te=%08x df=%u/100ms\n",
+	    flip.intf, flip_rd(i1 + 0x000), flip_rd(i1 + 0x004), flip_rd(i1 + 0x008),
+	    flip_rd(i1 + 0x00c), flip_rd(i1 + 0x014), flip_rd(i1 + 0x01c), flip_rd(i1 + 0x024),
+	    flip_rd(i1 + 0x03c), flip_rd(i1 + FLIP_INTF_AUTOREFRESH), flip_rd(i1 + FLIP_INTF_TEAR_VSYNC), df);
 }
 
 /* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
