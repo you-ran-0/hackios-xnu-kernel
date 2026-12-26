@@ -60,8 +60,8 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 
 #define C2Q_TICK_MS             50u
 #define C2Q_DOWN_MS             200u
-#define C2Q_BOOST_MS            1500u
-#define C2Q_BOOT_BOOST_MS       45000u
+#define C2Q_BOOST_MS            800u
+#define C2Q_BOOT_BOOST_MS       30000u
 #define C2Q_BUSY_TARGET         800u
 #define C2Q_REPORT_MS           30000u
 

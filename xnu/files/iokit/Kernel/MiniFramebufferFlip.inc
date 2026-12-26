@@ -29,6 +29,7 @@ extern "C" void loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t he
 static void dpu_scale_report_scanout(uint64_t pa);
 
 static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
+static TUNABLE(uint32_t, gAutoRefresh, "fb_autorefresh", 1);
 /* fb_idle_probe=1 exposes readback, 2 permits manual pauses, and 3 follows screen power requests. */
 static TUNABLE(uint32_t, gFBIdleProbe, "fb_idle_probe", 0);
 static uint32_t gFBIdleProbeIntf;
@@ -101,6 +102,7 @@ static struct {
 	uint64_t        watch_last;               /* when it was last pointed again */
 	bool            watch_dumped, watch_ceased;
 	uint32_t        probe_auto, probe_te;
+	uint32_t        saved_autorefresh;
 	thread_call_t   probe_timer;
 	uint64_t        probe_deadline;
 } flip;
@@ -451,6 +453,20 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.ready = true;
 	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
 	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
+	if (annibale_platform_is_c2q() && gAutoRefresh != 0 && flip.intf >= 1 && flip.intf <= 2) {
+		uint32_t base = FLIP_INTF(flip.intf);
+		uint32_t ar = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+		if ((ar & FLIP_AUTOREFRESH_ENABLE) != 0 && (ar & 0xffffu) > 1u) {
+			flip.saved_autorefresh = ar;
+			uint32_t want = (ar & ~0xffffu) | 1u;
+			flip_wr(base + FLIP_INTF_AUTOREFRESH, want);
+			uint32_t f0 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+			IOSleep(200);
+			uint32_t f1 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+			IOLog("MiniIOMobileFramebuffer: flip: c2q intf%u autorefresh %08x -> %08x (readback %08x, %u frames in 200 ms)\n",
+			    flip.intf, ar, want, flip_rd(base + FLIP_INTF_AUTOREFRESH), f1 - f0);
+		}
+	}
 }
 
 /* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
@@ -734,6 +750,10 @@ MiniIOMobileFramebufferQuiesce(void)
 			return false;
 		}
 		annibale_tl("fb return: boot framebuffer and refresh verified\n");
+	}
+	if (flip.saved_autorefresh != 0 && flip.intf >= 1 && flip.intf <= 2) {
+		flip_wr(FLIP_INTF(flip.intf) + FLIP_INTF_AUTOREFRESH, flip.saved_autorefresh);
+		flip.saved_autorefresh = 0;
 	}
 	loader_set_scanout_pa(0);
 	flip.shown = 0;

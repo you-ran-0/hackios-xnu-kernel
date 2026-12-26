@@ -581,7 +581,7 @@ IOMobileFramebuffer::start(IOService * provider)
 		} else {
 			IOLog("MiniIOMobileFramebuffer: no memory for a recording of %u MB\n", gRecMegabytes);
 		}
-	} else if (ensureRecBuffer(96)) {
+	} else if (!annibale_platform_is_c2q() && ensureRecBuffer(96)) {
 		fRecDone = true;
 		fRecDurationNs = 0;
 		IOLog("MiniIOMobileFramebuffer: reserved %llu MB runtime recording buffer at %#llx\n",

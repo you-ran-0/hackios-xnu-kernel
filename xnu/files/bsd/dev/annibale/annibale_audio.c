@@ -382,8 +382,10 @@ audio_recording_init(void)
 void
 annibale_audio_init(void)
 {
-	annibale_reboot_probe();
-	annibale_pon_log();
+	if (!annibale_platform_is_c2q()) {
+		annibale_reboot_probe();
+		annibale_pon_log();
+	}
 	int major = cdevsw_add(-1, &audio_cdevsw);
 
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-audio") == NULL) {
@@ -392,7 +394,9 @@ annibale_audio_init(void)
 	}
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
-	annibale_virtio_sound_init();
+	if (!annibale_platform_is_c2q()) {
+		annibale_virtio_sound_init();
+	}
 	if (annibale_platform_is_annibale()) {
 		annibale_haptic_init();
 		annibale_buttons_init();

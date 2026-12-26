@@ -466,9 +466,13 @@ annibale_input_init(void)
 		c2q_battery_init();
 		c2q_adreno6_init();
 	}
-	annibale_virtio_input_init();
-	annibale_goodix_init();
+	if (!annibale_platform_is_c2q()) {
+		annibale_virtio_input_init();
+		annibale_goodix_init();
+	}
 	annibale_ufs_init();
 	annibale_net_init();
-	annibale_bt_probe_init();
+	if (!annibale_platform_is_c2q()) {
+		annibale_bt_probe_init();
+	}
 }

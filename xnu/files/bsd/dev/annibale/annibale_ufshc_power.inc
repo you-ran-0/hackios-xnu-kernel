@@ -132,10 +132,16 @@ ufs_corner_of(uint32_t hz)
 	return ufs_rcg_corners[sizeof(ufs_rcg_corners) / sizeof(ufs_rcg_corners[0]) - 1].level;
 }
 
+extern bool annibale_platform_is_c2q(void);
+
 /* At the probe, before anything else of this kernel votes CX or MX. */
 static void
 ufshc_power_resident(void)
 {
+	if (annibale_platform_is_c2q()) {
+		hc_say("ufs: native: c2q skips SM8750 RPMh/GCC-Sun votes (UEFI clocks active)\n");
+		return;
+	}
 	vm_offset_t page = ml_io_map(UFS_GCC_PAGE_PHYS, UFS_GCC_PAGE_SIZE);
 	uint32_t hz[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX }, level = 0;
 	bool cx = false, mx = false;
@@ -163,6 +169,10 @@ ufshc_power_resident(void)
 static bool
 ufshc_power_bandwidth(bool on)
 {
+	if (annibale_platform_is_c2q()) {
+		(void)on;
+		return true;
+	}
 	bool ok = true;
 
 	for (unsigned i = 0; i < UFS_PATH_BCMS; i++) {

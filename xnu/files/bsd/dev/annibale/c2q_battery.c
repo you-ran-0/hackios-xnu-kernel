@@ -368,13 +368,14 @@ c2q_battery_sample(struct annibale_battery_state *st, bool verbose_raw)
 		status = external ? (pct100 >= 9950 ? 4 : 1) : 2;
 	}
 
-	/* MAX77705 Samsung FG capacity LSB = 1000 uAh (1 mAh) with fg_resistor=2; log raw on first read. */
-	int32_t charge_uah = cap_ok ? (int32_t)rep_cap * 1000 : 0;
+	/* Note 20 Ultra live.dtb: DESIGN_CAP=0xfdc (4060) corresponds to 4500 mAh typical (fg_resistor=2). */
+	int32_t charge_uah = cap_ok
+	    ? (int32_t)(((uint64_t)rep_cap * 4500000ULL) / 0xfdcULL) : 0;
 	int32_t full_uah = (cap_ok && full_cap > 500u && full_cap < 12000u)
-	    ? (int32_t)full_cap * 1000 : C2Q_DESIGN_UAH_FALLBACK;
+	    ? (int32_t)(((uint64_t)full_cap * 4500000ULL) / 0xfdcULL) : C2Q_DESIGN_UAH_FALLBACK;
 	int32_t design_uah = (cap_ok && design_cap > 500u && design_cap < 12000u)
-	    ? (int32_t)design_cap * 1000 : C2Q_DESIGN_UAH_FALLBACK;
-	int32_t cycles = cap_ok ? (int32_t)(cycles_raw / 100u) : 0;
+	    ? (int32_t)(((uint64_t)design_cap * 4500000ULL) / 0xfdcULL) : C2Q_DESIGN_UAH_FALLBACK;
+	int32_t cycles = cap_ok ? (int32_t)cycles_raw : 0;
 
 	memset(st, 0, sizeof(*st));
 	st->size = sizeof(*st);
