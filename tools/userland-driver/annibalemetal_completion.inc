@@ -384,6 +384,7 @@ rw_completion_main(void *unused)
 {
 	(void)unused;
 	pthread_setname_np("annibale.metal.completion");
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	rw_completion_tid = pthread_self();
 	for (;;) {
 		struct rw_completion *item;
