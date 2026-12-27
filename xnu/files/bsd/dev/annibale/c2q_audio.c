@@ -22,7 +22,8 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define C2Q_QUP1_SE11_I2C_PHYS  0x00a8c000UL
 #define C2Q_QUP1_SE11_I2C_SIZE  0x4000UL
 #define C2Q_GENI_FW_REVISION_RO 0x068u
-#define C2Q_TLMM_PHYS           0x0f100000UL
+#define C2Q_TLMM_SOUTH_PHYS     0x0f500000UL
+#define C2Q_TLMM_NORTH_PHYS     0x0f900000UL
 #define C2Q_TLMM_SIZE           0x00100000UL
 #define C2Q_AMP_RST_BOT_GPIO    69u
 #define C2Q_AMP_RST_RCV_GPIO    75u
@@ -43,14 +44,15 @@ c2q_audio_init(void)
 	if (enable == 0) {
 		return;
 	}
-	vm_offset_t tlmm = ml_io_map(C2Q_TLMM_PHYS, C2Q_TLMM_SIZE);
-	if (tlmm == 0) {
+	vm_offset_t south = ml_io_map(C2Q_TLMM_SOUTH_PHYS, C2Q_TLMM_SIZE);
+	vm_offset_t north = ml_io_map(C2Q_TLMM_NORTH_PHYS, C2Q_TLMM_SIZE);
+	if (south == 0 || north == 0) {
 		printf("c2q_audio: TLMM map failed\n");
 		return;
 	}
-	uint32_t rst_bot = c2q_rd32(tlmm, 0x1000u * C2Q_AMP_RST_BOT_GPIO);
-	uint32_t rst_rcv = c2q_rd32(tlmm, 0x1000u * C2Q_AMP_RST_RCV_GPIO);
-	uint32_t irq_cfg = c2q_rd32(tlmm, 0x1000u * C2Q_AMP_IRQ_GPIO);
+	uint32_t rst_bot = c2q_rd32(south, 0x1000u * C2Q_AMP_RST_BOT_GPIO);
+	uint32_t rst_rcv = c2q_rd32(south, 0x1000u * C2Q_AMP_RST_RCV_GPIO);
+	uint32_t irq_cfg = c2q_rd32(north, 0x1000u * C2Q_AMP_IRQ_GPIO);
 	uint32_t rev = 0;
 	if (enable >= 2) {
 		vm_offset_t i2c = ml_io_map(C2Q_QUP1_SE11_I2C_PHYS, C2Q_QUP1_SE11_I2C_SIZE);

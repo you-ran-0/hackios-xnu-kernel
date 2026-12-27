@@ -117,7 +117,7 @@ c2q_rpmh_entry_locked(const char *name, const uint8_t **aux, unsigned *aux_len)
 		return 0u;
 	}
 	char id[8] = { 0 };
-	strlcpy(id, name, sizeof(id));
+	strncpy(id, name, sizeof(id));
 	for (unsigned s = 0; s < 8u; s++) {
 		const struct c2q_cmd_db_slave *sl = &db->slave[s];
 		if (sl->count == 0u || sl->count > 512u ||

@@ -4,8 +4,8 @@
  * GCC offsets & 16x oversampling verified on SM8250 by hackios-op8pro/instantnoodle_bt.c.
  * Note20U live.dtb verified:
  *   - UART: qup_uart@998000 (size 0x4000), SPI 0x25f (607 -> GIC INTID 639)
- *   - Pins: GPIO16..19 (NORTH, func 1 qup6), bt-reset=GPIO76 (NORTH), bt-wake=GPIO124 (NORTH),
- *           bt-host-wake=GPIO142 (SOUTH)
+ *   - Pins: GPIO16..19 (NORTH, func 1 qup6), bt-reset=GPIO76 (SOUTH), bt-wake=GPIO124 (NORTH),
+ *           bt-host-wake=GPIO142 (WEST)
  *   - Firmware (.hcd): pure back-to-back HCI commands [opcode_lo, opcode_hi, plen, params...]
  *     containing 0xfc4c (Write_RAM) and 0xfc4e (Launch_RAM).
  *
@@ -52,6 +52,7 @@ c2q_bt_mark(const char *tag)
 #define C2Q_BT_GPLL0_USER_CTL   0x0000cu
 #define C2Q_BT_CBCR_OFF         (1u << 31)
 
+#define C2Q_TLMM_WEST_PHYS      0x0f100000UL
 #define C2Q_TLMM_SOUTH_PHYS     0x0f500000UL
 #define C2Q_TLMM_NORTH_PHYS     0x0f900000UL
 #define C2Q_TLMM_SIZE           0x00100000UL
@@ -127,7 +128,7 @@ c2q_bt_mark(const char *tag)
 #define C2Q_BT_RX_BUF_CAP       4096u
 
 static struct {
-	vm_offset_t gcc0, gcc17, gcc52, north, south, se;
+	vm_offset_t gcc0, gcc17, gcc52, west, south, north, se;
 	uint32_t baud;
 	uint32_t rx_head, rx_len;
 	uint8_t rx_buf[C2Q_BT_RX_BUF_CAP];

@@ -1,7 +1,7 @@
 /*
  * SM-N9860 (c2q / SM8250-AB) Broadcom BCM4375 Wi-Fi (14e4:4475) bring-up (boot-arg c2q_wifi=0..3).
  *
- *   c2q_wifi=1: read-only TLMM (correct NORTH/SOUTH tiles) probe
+ *   c2q_wifi=1: read-only TLMM (WEST/SOUTH/NORTH tiles) probe
  *   c2q_wifi=2: bring up SM8250 PCIe0 RC + 99-entry Note20U PHY + LTSSM + enumerate 14e4:4475 + BAR0
  *   c2q_wifi=3: also configure APPS SMMU CB (SID 0x1c01 mask 0) + MSI doorbell mapping (SPI 768..799)
  *
@@ -40,14 +40,15 @@ c2q_wifi_init(void)
 	if (enable == 0) {
 		return;
 	}
-	g_c2q_wifi.north = ml_io_map(C2Q_W_TLMM_NORTH, C2Q_W_TLMM_SIZE);
+	g_c2q_wifi.west = ml_io_map(C2Q_W_TLMM_WEST, C2Q_W_TLMM_SIZE);
 	g_c2q_wifi.south = ml_io_map(C2Q_W_TLMM_SOUTH, C2Q_W_TLMM_SIZE);
-	if (!g_c2q_wifi.north || !g_c2q_wifi.south) {
+	g_c2q_wifi.north = ml_io_map(C2Q_W_TLMM_NORTH, C2Q_W_TLMM_SIZE);
+	if (!g_c2q_wifi.west || !g_c2q_wifi.south || !g_c2q_wifi.north) {
 		printf("c2q_wifi: TLMM map failed\n");
 		return;
 	}
-	uint32_t reg_on = c2q_w_rd(g_c2q_wifi.north + 0x1000u * C2Q_WL_REG_ON_GPIO);
-	uint32_t hwake = c2q_w_rd(g_c2q_wifi.south + 0x1000u * C2Q_WL_HOST_WAKE_GPIO);
+	uint32_t reg_on = c2q_w_rd(g_c2q_wifi.south + 0x1000u * C2Q_WL_REG_ON_GPIO);
+	uint32_t hwake = c2q_w_rd(g_c2q_wifi.west + 0x1000u * C2Q_WL_HOST_WAKE_GPIO);
 	uint32_t perst = c2q_w_rd(g_c2q_wifi.north + 0x1000u * C2Q_PCIE0_PERST_GPIO);
 	uint32_t clkreq = c2q_w_rd(g_c2q_wifi.north + 0x1000u * C2Q_PCIE0_CLKREQ_GPIO);
 	printf("c2q_wifi: BCM4375 probe pcie0=%#x wl90=%#x hw143=%#x perst79=%#x clkreq80=%#x\n",

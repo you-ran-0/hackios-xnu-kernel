@@ -1,7 +1,7 @@
 /*
  * SM-N9860 (c2q / SM8250-AB) Broadcom BCM4375 Bluetooth bring-up (boot-arg c2q_bt=0..3).
  *
- *   c2q_bt=1: read-only TLMM (correct NORTH/SOUTH tiles) + safe SE6 clock/fw_rev probe
+ *   c2q_bt=1: read-only TLMM (WEST/SOUTH/NORTH tiles) + safe SE6 clock/fw_rev probe
  *   c2q_bt=2: enable SE6 clocks, pulse GPIO76 bt-reset, UART 115200 16x, HCI_Reset + Read_Local_Version
  *   c2q_bt=3: load fw/bcm4375B1_*.hcd (c2q_bt_fw=murata|semco|semco_sem, default semco),
  *             optional 3 Mbaud (c2q_bt_baud=3000000), serve /dev/uart.bluetooth + Skywalk for bluetoothd
@@ -67,9 +67,9 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_TX,  C2Q_BT_FUNC_QUP6, 0u, 2u, true, true);
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_RX,  C2Q_BT_FUNC_QUP6, 3u, 2u, false, false);
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_WAKE_GPIO, 0u, 0u, 2u, true, true);
-	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, false);
+	c2q_bt_gpio_cfg(g_c2q_bt.south, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, false);
 	IOSleep(50);
-	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, true);
+	c2q_bt_gpio_cfg(g_c2q_bt.south, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, true);
 	IOSleep(150);
 	if (step_cap < 6u) {
 		printf("c2q_bt: stopped at step_cap=%u after GPIO reset\n", step_cap);
@@ -171,17 +171,18 @@ c2q_bt_init(void)
 	g_c2q_bt.gcc0 = ml_io_map(C2Q_GCC_PHYS, 0x1000UL);
 	g_c2q_bt.gcc17 = ml_io_map(C2Q_GCC_PHYS + 0x17000UL, 0x1000UL);
 	g_c2q_bt.gcc52 = ml_io_map(C2Q_GCC_PHYS + 0x52000UL, 0x1000UL);
-	g_c2q_bt.north = ml_io_map(C2Q_TLMM_NORTH_PHYS, C2Q_TLMM_SIZE);
+	g_c2q_bt.west = ml_io_map(C2Q_TLMM_WEST_PHYS, C2Q_TLMM_SIZE);
 	g_c2q_bt.south = ml_io_map(C2Q_TLMM_SOUTH_PHYS, C2Q_TLMM_SIZE);
+	g_c2q_bt.north = ml_io_map(C2Q_TLMM_NORTH_PHYS, C2Q_TLMM_SIZE);
 	g_c2q_bt.se = ml_io_map(C2Q_BT_UART_PHYS, C2Q_BT_UART_SIZE);
 	if (!g_c2q_bt.gcc0 || !g_c2q_bt.gcc17 || !g_c2q_bt.gcc52 ||
-	    !g_c2q_bt.north || !g_c2q_bt.south || !g_c2q_bt.se) {
+	    !g_c2q_bt.west || !g_c2q_bt.south || !g_c2q_bt.north || !g_c2q_bt.se) {
 		printf("c2q_bt: MMIO map failed\n");
 		return;
 	}
-	uint32_t rst = c2q_bt_rd(g_c2q_bt.north, 0x1000u * C2Q_BT_RST_GPIO);
+	uint32_t rst = c2q_bt_rd(g_c2q_bt.south, 0x1000u * C2Q_BT_RST_GPIO);
 	uint32_t wake = c2q_bt_rd(g_c2q_bt.north, 0x1000u * C2Q_BT_WAKE_GPIO);
-	uint32_t hwake = c2q_bt_rd(g_c2q_bt.south, 0x1000u * C2Q_BT_HOST_WAKE_GPIO);
+	uint32_t hwake = c2q_bt_rd(g_c2q_bt.west, 0x1000u * C2Q_BT_HOST_WAKE_GPIO);
 	bool clks = c2q_bt_clocks_running();
 	uint32_t rev = clks ? c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_FW_REV_RO) : 0u;
 	printf("c2q_bt: BCM4375 probe se6=%#x clks=%u fw_rev=%#x rst76=%#x wake124=%#x hwake142=%#x\n",

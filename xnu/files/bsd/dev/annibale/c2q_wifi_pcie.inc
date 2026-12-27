@@ -7,7 +7,8 @@
  * Note20U live.dtb differences applied:
  *   - qcom,target-link-speed = 1 (2.5 GT/s default; override via c2q_wifi_gen=2)
  *   - qcom,ep-latency = 10 ms
- *   - GPIOs: wl_reg_on=90, perst=79, clkreq=80 (NORTH 0x0f900000), wl_host_wake=143 (SOUTH 0x0f500000)
+ *   - GPIOs: wl_reg_on=90 (SOUTH 0x0f500000), perst=79, clkreq=80 (NORTH 0x0f900000),
+ *            wl_host_wake=143 (WEST 0x0f100000)
  *
  * Included by c2q_wifi.c (no build-file list edits required).
  */
@@ -34,6 +35,7 @@ c2q_w_mark(const char *tag)
 	}
 }
 
+#define C2Q_W_TLMM_WEST         0x0f100000UL
 #define C2Q_W_TLMM_SOUTH        0x0f500000UL
 #define C2Q_W_TLMM_NORTH        0x0f900000UL
 #define C2Q_W_TLMM_SIZE         0x00100000UL
@@ -153,7 +155,7 @@ static const uint16_t c2q_pcie_phy_seq[99][2] = {
 };
 
 static struct {
-	vm_offset_t north, south;
+	vm_offset_t west, south, north;
 	vm_offset_t gcc52, gcc6b, gcc6c, gcc6f, gcc8c, gcc8d, gcc90;
 	vm_offset_t parf, phy, dbi, iatu, conf, smmu;
 	bool link_up;
@@ -303,12 +305,16 @@ c2q_w_pcie_bringup(void)
 	if (step_cap < 2u) {
 		return false;
 	}
-	/* Power BCM4375 via wl_reg_on (GPIO90), hold PERST (GPIO79) low, enable CLKREQ (GPIO80). */
+	/* Power BCM4375 via wl_reg_on (GPIO90 SOUTH), hold PERST (GPIO79 NORTH) low, enable CLKREQ (GPIO80 NORTH). */
 	c2q_w_mark("[W2]");
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_PCIE0_PERST_GPIO, 0u, 1u, 2u, true, false);
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_PCIE0_CLKREQ_GPIO, C2Q_FUNC_PCIE0, 3u, 2u, false, false);
-	c2q_w_gpio(g_c2q_wifi.north, C2Q_WL_REG_ON_GPIO, 0u, 3u, 16u, true, true);
+	c2q_w_gpio(g_c2q_wifi.south, C2Q_WL_REG_ON_GPIO, 0u, 3u, 16u, true, true);
 	IOSleep(10);
+	if (step_cap < 3u) {
+		printf("c2q_wifi: stopped at step_cap=%u after GPIO power-on\n", step_cap);
+		return false;
+	}
 
 	/* Enable PCIe0 GDSC + clocks + BCR resets */
 	c2q_w_mark("[W3]");
