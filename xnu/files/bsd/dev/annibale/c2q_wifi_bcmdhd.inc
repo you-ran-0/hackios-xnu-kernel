@@ -313,10 +313,18 @@ c2q_w_bcmdhd_phase2a(void)
 		    g_c2q_wifi.smmu_on ? 1u : 0u);
 		return false;
 	}
+	uint32_t p2step = 6u;
+	(void)PE_parse_boot_argn("c2q_wifi_p2step", &p2step, sizeof(p2step));
 	/* Disable ASPM L0s/L1 on EP link control (0xbc) for clean FW boot. */
+	c2q_w_mark("[P0]");
 	uint32_t lsc = c2q_w_rd(g_c2q_wifi.conf + 0xbcu);
 	c2q_w_wr(g_c2q_wifi.conf + 0xbcu, lsc & ~3u);
+	if (p2step < 1u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u after ASPM\n", p2step);
+		return false;
+	}
 
+	c2q_w_mark("[P1]");
 	uint32_t chipid_reg = c2q_b_win_rd(C2Q_BRCM_CC_BASE + C2Q_BRCM_CC_CHIPID);
 	uint32_t chipid = chipid_reg & 0xffffu;
 	uint32_t chiprev = (chipid_reg >> 16) & 0x0fu;
@@ -327,6 +335,11 @@ c2q_w_bcmdhd_phase2a(void)
 		printf("c2q_wifi: p2a unexpected chipid %#x\n", chipid);
 		return false;
 	}
+	if (p2step < 2u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u after CHIPID\n", p2step);
+		return false;
+	}
+	c2q_w_mark("[P2]");
 	c2q_b_scan_erom(erom_ptr);
 
 	const struct c2q_brcm_core *arm = c2q_b_find_core(C2Q_BCMA_CORE_ARM_CR4, 0u);
@@ -340,6 +353,11 @@ c2q_w_bcmdhd_phase2a(void)
 		printf("c2q_wifi: p2a missing ARM or PCIE2 core\n");
 		return false;
 	}
+	if (p2step < 3u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u after EROM\n", p2step);
+		return false;
+	}
+	c2q_w_mark("[P3]");
 
 	/* Mask PCIe2 mailbox interrupts and clear pending bits before halting ARM. */
 	if (pcie2->rev >= 64u) {
@@ -401,6 +419,11 @@ c2q_w_bcmdhd_phase2a(void)
 
 	uint32_t resetvec = 0u;
 	memcpy(&resetvec, fw, 4u);
+	if (p2step < 4u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u before BAR2 FW write\n", p2step);
+		return false;
+	}
+	c2q_w_mark("[P4]");
 	printf("c2q_wifi: p2a loading fw (%llu B md%d, rstvec=%#x) + %s (%u B stripped) into BAR2+%#x\n",
 	    (unsigned long long)fw_sz, fw_disk, resetvec, nv_name, nv_len, C2Q_BCM4375_RAMBASE);
 	c2q_b_tcm_copy_to(C2Q_BCM4375_RAMBASE, fw, (uint32_t)fw_sz);
@@ -409,6 +432,11 @@ c2q_w_bcmdhd_phase2a(void)
 	c2q_b_tcm_copy_to(nv_at, nv_buf, nv_len);
 	kmem_free(kernel_map, nv_va, round_page(32768u));
 	__builtin_arm_dsb(0xf);
+	if (p2step < 5u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 FW write\n", p2step);
+		return false;
+	}
+	c2q_w_mark("[P5]");
 
 	/* Release ARM core reset (brcmf_chip_cr4_set_active / ca7). */
 	if (is_ca7) {

@@ -157,45 +157,32 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	printf("c2q_bt: HCD elapsed %llu ms at %u baud (drained %u B)\n",
 	    (unsigned long long)(hcd_ns / 1000000ULL), c2q_bt_get_baud(), post_hcd_drop);
 	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
-		c2q_bt_hci_diag(c2q_bt_get_baud() == 3000000u ? "post-HCD HCI_Reset@3M" : "post-HCD HCI_Reset@115k");
-		/* Some BCM4375 builds revert UART baud to 115200 after Launch_RAM; re-sync cleanly. */
-		if (c2q_bt_get_baud() != 115200u) {
+		c2q_bt_hci_diag("post-HCD HCI_Reset@115k");
+		printf("c2q_bt: post-patch HCI_Reset failed\n");
+		annibale_bt_ios_ended();
+		thread_terminate(current_thread());
+		return;
+	}
+	if (want_baud == 3000000u) {
+		uint8_t cmd_baud[9] = { 0x18u, 0xfcu, 0x06u, 0x00u, 0x00u,
+			(uint8_t)(want_baud), (uint8_t)(want_baud >> 8),
+			(uint8_t)(want_baud >> 16), (uint8_t)(want_baud >> 24) };
+		if (c2q_bt_hci_cmd(cmd_baud, sizeof(cmd_baud), ev, sizeof(ev), &ev_len, 500u)) {
 			c2q_bt_flow_control(false);
 			IOSleep(5);
 			(void)c2q_bt_drain_rx();
-			bool ok115 = c2q_bt_set_baud(115200u);
+			bool ok = c2q_bt_set_baud(want_baud);
 			c2q_bt_flow_control(true);
-			IOSleep(10);
-			printf("c2q_bt: fallback UART to 115200 baud: %s\n", ok115 ? "OK" : "FAIL");
-		}
-		if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
-			c2q_bt_hci_diag("post-HCD HCI_Reset");
-			printf("c2q_bt: post-patch HCI_Reset failed\n");
-			annibale_bt_ios_ended();
-			thread_terminate(current_thread());
-			return;
-		}
-		if (want_baud == 3000000u) {
-			uint8_t cmd_baud[9] = { 0x18u, 0xfcu, 0x06u, 0x00u, 0x00u,
-				(uint8_t)(want_baud), (uint8_t)(want_baud >> 8),
-				(uint8_t)(want_baud >> 16), (uint8_t)(want_baud >> 24) };
-			if (c2q_bt_hci_cmd(cmd_baud, sizeof(cmd_baud), ev, sizeof(ev), &ev_len, 500u)) {
+			IOSleep(5);
+			printf("c2q_bt: post-HCD switch to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+			if (!ok) {
 				c2q_bt_flow_control(false);
-				IOSleep(5);
-				(void)c2q_bt_drain_rx();
-				bool ok = c2q_bt_set_baud(want_baud);
+				(void)c2q_bt_set_baud(115200u);
 				c2q_bt_flow_control(true);
 				IOSleep(5);
-				printf("c2q_bt: post-HCD switch to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
-				if (!ok) {
-					c2q_bt_flow_control(false);
-					(void)c2q_bt_set_baud(115200u);
-					c2q_bt_flow_control(true);
-					IOSleep(5);
-				}
-			} else {
-				printf("c2q_bt: post-HCD 0xfc18 rejected; staying at 115200 baud\n");
 			}
+		} else {
+			printf("c2q_bt: post-HCD 0xfc18 rejected; staying at 115200 baud\n");
 		}
 	}
 	uint8_t bd_addr[6] = { 0 };

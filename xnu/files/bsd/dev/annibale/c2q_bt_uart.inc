@@ -626,7 +626,13 @@ c2q_bt_load_hcd(const char *fw_name)
 		off += rlen;
 		recs++;
 	}
-	printf("c2q_bt: .hcd uploaded OK (%u records); waiting 250 ms for Launch_RAM\n", recs);
+	printf("c2q_bt: .hcd uploaded OK (%u records); syncing UART for Launch_RAM\n", recs);
+	if (c2q_bt_get_baud() != 115200u) {
+		c2q_bt_flow_control(false);
+		IOSleep(5);
+		(void)c2q_bt_set_baud(115200u);
+		c2q_bt_flow_control(true);
+	}
 	IOSleep(250);
 	return true;
 }

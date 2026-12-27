@@ -72,9 +72,10 @@ c2q_w_mark(const char *tag)
 #define C2Q_PCIE0_DBI_PHYS      0x60000000UL
 #define C2Q_PCIE0_IATU_PHYS     0x60001000UL
 #define C2Q_PCIE0_CONF_PHYS     0x60100000UL
-#define C2Q_PCIE0_BAR_PHYS      0x60300000UL
+#define C2Q_PCIE0_BAR_PHYS      0x60800000UL
 #define C2Q_PCIE0_BAR2_PHYS     0x60400000UL
-#define C2Q_PCIE0_BAR_WINDOW    0x03d00000UL
+#define C2Q_PCIE0_MEM_BASE      0x60400000UL
+#define C2Q_PCIE0_BAR_WINDOW    0x03c00000UL
 
 #define C2Q_PARF_SYS_CTRL       0x000u
 #define C2Q_PARF_PM_CTRL        0x020u
@@ -445,16 +446,16 @@ c2q_w_pcie_bringup(void)
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_LTAR, (uint32_t)C2Q_EP_BDF << 16);
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_UTAR, 0u);
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_CTRL2, 1u << 31);
-	/* Outbound iATU region 1 (MEM, cpu == pci) covering both BAR0 (0x60300000) and BAR2 (0x60400000). */
+	/* Outbound iATU region 1 (MEM, cpu == pci) covering PCI Bus 01 (0x60400000..0x63ffffff, leaving 0x60300000 to RC). */
 	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2, 0u);
 	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL1, 0x0u);
-	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LBAR, (uint32_t)C2Q_PCIE0_BAR_PHYS);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LBAR, (uint32_t)C2Q_PCIE0_MEM_BASE);
 	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_UBAR, 0u);
-	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LAR, (uint32_t)(C2Q_PCIE0_BAR_PHYS + C2Q_PCIE0_BAR_WINDOW - 1u));
-	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LTAR, (uint32_t)C2Q_PCIE0_BAR_PHYS);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LAR, (uint32_t)(C2Q_PCIE0_MEM_BASE + C2Q_PCIE0_BAR_WINDOW - 1u));
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LTAR, (uint32_t)C2Q_PCIE0_MEM_BASE);
 	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_UTAR, 0u);
 	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2, 1u << 31);
-	(void)c2q_w_rd(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2);
+	uint32_t iatu1_c2 = c2q_w_rd(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2);
 	c2q_w_set(g_c2q_wifi.dbi + C2Q_DBI_ASPM_CTRL, 0u, 1u << 15);
 	c2q_w_wr(g_c2q_wifi.dbi + C2Q_DBI_AUX_CLK_FREQ, 0x14u);
 
@@ -469,10 +470,9 @@ c2q_w_pcie_bringup(void)
 	g_c2q_wifi.dev_id = ids;
 	c2q_w_wr(g_c2q_wifi.dbi + 0x18u, 0x00010100u);
 	c2q_w_wr(g_c2q_wifi.dbi + 0x1cu, 0x000000f0u);
-	c2q_w_wr(g_c2q_wifi.dbi + 0x20u,
-	    (uint32_t)(((C2Q_PCIE0_BAR_PHYS + C2Q_PCIE0_BAR_WINDOW - 1u) >> 16) & 0xfff0u) << 16 |
-	    (uint32_t)((C2Q_PCIE0_BAR_PHYS >> 16) & 0xfff0u));
-	c2q_w_wr(g_c2q_wifi.dbi + 0x24u, 0x0000fff0u);
+	/* Non-prefetchable 0x60400000..0x609fffff (matches Note20U Android iomem.txt); prefetchable 0x60a00000..0x61ffffff. */
+	c2q_w_wr(g_c2q_wifi.dbi + 0x20u, 0x60906040u);
+	c2q_w_wr(g_c2q_wifi.dbi + 0x24u, 0x61f060a0u);
 	c2q_w_set(g_c2q_wifi.dbi + 0x04u, 0u, 0x6u);
 
 	uint32_t bar = c2q_w_rd(g_c2q_wifi.conf + 0x10u);
@@ -480,7 +480,7 @@ c2q_w_pcie_bringup(void)
 	c2q_w_wr(g_c2q_wifi.conf + 0x10u, 0xffffffffu);
 	uint32_t mask = c2q_w_rd(g_c2q_wifi.conf + 0x10u) & ~0xfu;
 	g_c2q_wifi.bar0_size = mask ? ((uint64_t)(~mask) + 1u) : 0u;
-	if (g_c2q_wifi.bar0_size != 0u && g_c2q_wifi.bar0_size <= C2Q_PCIE0_BAR_WINDOW) {
+	if (g_c2q_wifi.bar0_size != 0u && g_c2q_wifi.bar0_size <= 0x00200000u) {
 		c2q_w_wr(g_c2q_wifi.conf + 0x10u, (uint32_t)C2Q_PCIE0_BAR_PHYS | (bar & 0xfu));
 		if (wide) {
 			c2q_w_wr(g_c2q_wifi.conf + 0x14u, 0u);
@@ -505,12 +505,13 @@ c2q_w_pcie_bringup(void)
 	if (g_c2q_wifi.bar2_size != 0u) {
 		g_c2q_wifi.bar2 = ml_io_map(C2Q_PCIE0_BAR2_PHYS, (vm_size_t)g_c2q_wifi.bar2_size);
 	}
-	printf("c2q_wifi: ENUM %04x:%04x BAR0(%s)=%#lx size=%llu KB BAR2(%s)=%#lx size=%llu KB cmd=%#x\n",
-	    ids & 0xffffu, ids >> 16, wide ? "64b" : "32b",
+	printf("c2q_wifi: ENUM %04x:%04x BAR0(%s raw=%#x)=%#lx size=%llu KB BAR2(%s raw=%#x)=%#lx size=%llu KB cmd=%#x iatu1=%#x dbi20=%#x\n",
+	    ids & 0xffffu, ids >> 16, wide ? "64b" : "32b", bar,
 	    C2Q_PCIE0_BAR_PHYS, (unsigned long long)(g_c2q_wifi.bar0_size >> 10),
-	    wide2 ? "64b" : "32b",
+	    wide2 ? "64b" : "32b", bar2,
 	    C2Q_PCIE0_BAR2_PHYS, (unsigned long long)(g_c2q_wifi.bar2_size >> 10),
-	    c2q_w_rd(g_c2q_wifi.conf + 0x04u) & 0xffffu);
+	    c2q_w_rd(g_c2q_wifi.conf + 0x04u) & 0xffffu, iatu1_c2,
+	    c2q_w_rd(g_c2q_wifi.dbi + 0x20u));
 	return true;
 }
 
