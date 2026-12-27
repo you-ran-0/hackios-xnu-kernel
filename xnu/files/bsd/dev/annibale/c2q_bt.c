@@ -145,6 +145,7 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	} else if (strcmp(fw_sel, "semco_sem") == 0) {
 		fw_file = "bcm4375B1_semco_sem.hcd";
 	}
+	uint32_t hcd_baud = c2q_bt_get_baud();
 	uint64_t hcd_t0 = mach_absolute_time(), hcd_ns = 0;
 	if (!c2q_bt_load_hcd(fw_file)) {
 		c2q_bt_hci_diag("HCD");
@@ -155,7 +156,7 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	absolutetime_to_nanoseconds(mach_absolute_time() - hcd_t0, &hcd_ns);
 	uint32_t post_hcd_drop = c2q_bt_drain_rx();
 	printf("c2q_bt: HCD elapsed %llu ms at %u baud (drained %u B)\n",
-	    (unsigned long long)(hcd_ns / 1000000ULL), c2q_bt_get_baud(), post_hcd_drop);
+	    (unsigned long long)(hcd_ns / 1000000ULL), hcd_baud, post_hcd_drop);
 	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
 		c2q_bt_hci_diag("post-HCD HCI_Reset@115k");
 		printf("c2q_bt: post-patch HCI_Reset failed\n");

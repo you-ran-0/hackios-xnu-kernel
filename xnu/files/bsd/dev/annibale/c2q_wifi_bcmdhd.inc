@@ -130,14 +130,18 @@ c2q_b_tcm_copy_to(uint32_t off, const uint8_t *src, uint32_t len)
 	while (i + 4u <= len) {
 		uint32_t w;
 		memcpy(&w, src + i, 4u);
-		c2q_b_tcm_wr32(off + i, w);
+		*(volatile uint32_t *)(g_c2q_wifi.bar2 + off + i) = w;
 		i += 4u;
+		if ((i & 0xfffu) == 0u) {
+			__builtin_arm_dsb(0xf);
+		}
 	}
 	if (i < len) {
 		uint32_t w = 0u;
 		memcpy(&w, src + i, len - i);
-		c2q_b_tcm_wr32(off + i, w);
+		*(volatile uint32_t *)(g_c2q_wifi.bar2 + off + i) = w;
 	}
+	__builtin_arm_dsb(0xf);
 }
 
 static const struct c2q_brcm_core *
@@ -369,12 +373,23 @@ c2q_w_bcmdhd_phase2a(void)
 	}
 	c2q_w_wr(g_c2q_wifi.conf + C2Q_BRCM_PCIE_INTMASK, 0u);
 
-	/* Put ARM & D11 cores into passive/halt state before loading firmware. */
+	/* Put ARM & D11 cores into passive/halt state before loading firmware.
+	 * On Broadcom ARM_CR4, coredisable leaves RESET_CTL=1 which gates off TCM and
+	 * can abort BAR2 accesses; brcmf_chip_cr4_set_passive keeps CLK=1 and RESET_CTL=0
+	 * with CPUHALT asserted via resetcore(). */
+	uint32_t arm_io0 = c2q_b_win_rd(arm->wrap + C2Q_BCMA_IOCTL);
+	uint32_t arm_rc0 = c2q_b_win_rd(arm->wrap + C2Q_BCMA_RESET_CTL);
+	uint32_t arm_cap = c2q_b_win_rd(arm->base + 0x04u);
 	if (is_ca7) {
 		c2q_b_coredisable(arm, 0u, 0u);
 	} else {
-		c2q_b_coredisable(arm, C2Q_ARMCR4_IOCTL_CPUHALT, C2Q_ARMCR4_IOCTL_CPUHALT);
+		c2q_b_resetcore(arm, C2Q_ARMCR4_IOCTL_CPUHALT,
+		    C2Q_ARMCR4_IOCTL_CPUHALT, C2Q_ARMCR4_IOCTL_CPUHALT);
 	}
+	printf("c2q_wifi: p2a arm(%s) cap=%#x ioctl=%#x->%#x rctl=%#x->%#x\n",
+	    is_ca7 ? "ca7" : "cr4", arm_cap, arm_io0,
+	    c2q_b_win_rd(arm->wrap + C2Q_BCMA_IOCTL), arm_rc0,
+	    c2q_b_win_rd(arm->wrap + C2Q_BCMA_RESET_CTL));
 	for (unsigned i = 0u; i < 2u; i++) {
 		const struct c2q_brcm_core *d11 = c2q_b_find_core(C2Q_BCMA_CORE_80211, i);
 		if (d11) {
@@ -420,34 +435,50 @@ c2q_w_bcmdhd_phase2a(void)
 	uint32_t resetvec = 0u;
 	memcpy(&resetvec, fw, 4u);
 	if (p2step < 4u) {
+		kmem_free(kernel_map, nv_va, round_page(32768u));
 		printf("c2q_wifi: p2a stopped at p2step=%u before BAR2 FW write\n", p2step);
 		return false;
 	}
-	c2q_w_mark("[P4]");
+	c2q_w_mark("[P4a]");
+	uint32_t top_slot = C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - 4u;
+	uint32_t tcm0 = c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE);
+	c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE, 0x5aa51234u);
+	uint32_t tcm_chk = c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE);
+	c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE, tcm0);
+	uint32_t top0 = c2q_b_tcm_rd32(top_slot);
+	printf("c2q_wifi: p2a BAR2 probe rambase=%#x old=%#x chk=%#x top=%#x\n",
+	    C2Q_BCM4375_RAMBASE, tcm0, tcm_chk, top0);
+	if (p2step < 5u) {
+		kmem_free(kernel_map, nv_va, round_page(32768u));
+		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 probe\n", p2step);
+		return false;
+	}
+	c2q_w_mark("[P4b]");
 	printf("c2q_wifi: p2a loading fw (%llu B md%d, rstvec=%#x) + %s (%u B stripped) into BAR2+%#x\n",
 	    (unsigned long long)fw_sz, fw_disk, resetvec, nv_name, nv_len, C2Q_BCM4375_RAMBASE);
 	c2q_b_tcm_copy_to(C2Q_BCM4375_RAMBASE, fw, (uint32_t)fw_sz);
-	c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - 4u, 0u);
+	c2q_b_tcm_wr32(top_slot, 0u);
 	uint32_t nv_at = C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - nv_len;
 	c2q_b_tcm_copy_to(nv_at, nv_buf, nv_len);
 	kmem_free(kernel_map, nv_va, round_page(32768u));
 	__builtin_arm_dsb(0xf);
-	if (p2step < 5u) {
-		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 FW write\n", p2step);
+	c2q_w_mark("[P4c]");
+	if (p2step < 6u) {
+		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 FW write (fw0=%#x nv0=%#x)\n",
+		    p2step, c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE), c2q_b_tcm_rd32(nv_at));
 		return false;
 	}
 	c2q_w_mark("[P5]");
 
-	/* Release ARM core reset (brcmf_chip_cr4_set_active / ca7). */
+	/* Release ARM core reset (brcmf_pcie_buscore_activate writes rstvec to TCM offset 0). */
 	if (is_ca7) {
 		c2q_b_resetcore(arm, 0u, 0u, 0u);
 	} else {
-		c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE, resetvec);
+		c2q_b_tcm_wr32(0u, resetvec);
 		c2q_b_resetcore(arm, C2Q_ARMCR4_IOCTL_CPUHALT, 0u, 0u);
 	}
 
 	uint32_t shared_addr = 0u;
-	uint32_t top_slot = C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - 4u;
 	for (unsigned ms = 0u; ms < 3000u; ms += 10u) {
 		IOSleep(10);
 		uint32_t v = c2q_b_tcm_rd32(top_slot);
