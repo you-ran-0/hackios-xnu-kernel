@@ -146,6 +146,16 @@ def main() -> None:
     else:
         has_vcso_ext = False
 
+    # 1b. Forward-declare rwa_uniform_extents before air_metal_compute.inc
+    am_f = air_dir / "air_metal.c"
+    must_replace(
+        am_f,
+        '#include "air_metal_compute.inc"',
+        "static void rwa_uniform_extents(const nir_shader *nir, unsigned extent[PIPE_MAX_CONSTANT_BUFFERS]);\n"
+        '#include "air_metal_compute.inc"',
+        "forward-declare rwa_uniform_extents before air_metal_compute.inc",
+    )
+
     # 2. Inject helper + update bind_stage signature and AIR_RESOURCE_CONSTANT_BUFFER upload clamp
     bind_f = air_dir / "air_metal_bind.inc"
     must_replace(
