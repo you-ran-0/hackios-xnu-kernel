@@ -20,6 +20,11 @@
  *   64  switch panel + DPU to native fhd120hs geometry 1080x2316 (60 Hz unless bit 7 set)
  *   128 also transmit samsung,vrr_tx_cmds_revA (120 Hz HS)
  *   256 transmit packets >= 16 B (DSC PPS, long VRR cmds) via DMA_CMD_OFFSET instead of TPG FIFO
+ *   512 skip vrr[3] (1-byte 0x00 NOP marker)
+ *   1024 read-only dump of DSI0 stream/compression regs (0x50..0x64, 0xb0..0xc4, 0x2a0..0x2bc),
+ *        merge3d0, dsc0 (0x30..0x54), and intf1 (0x280..0x29c)
+ *   2048 update matching wqhd60ns DSI0 stream/compression dimensions (1440/720/3088 -> 1080/540/2316)
+ *        before re-enabling autorefresh and firing CTL_START
  *
  * Included by MiniFramebufferFlip.inc.
  */
@@ -378,6 +383,42 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		}
 	}
 
+	uint32_t pre_sts = c2q_dsi_rd(dsi, C2Q_DSI_STATUS);
+	uint32_t pre_fifo = c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS);
+	if ((gFhd120 & 2048u) != 0u) {
+		static const uint32_t stream_offs[] = { 0x054u, 0x058u, 0x05cu, 0x060u };
+		static const uint32_t comp_offs[] = { 0x2a4u, 0x2a8u, 0x2acu, 0x2b0u };
+		for (unsigned i = 0; i < sizeof(stream_offs) / sizeof(stream_offs[0]); i++) {
+			uint32_t off = stream_offs[i];
+			uint32_t v = c2q_dsi_rd(dsi, off);
+			uint16_t hi = (uint16_t)(v >> 16), lo = (uint16_t)(v & 0xffffu);
+			uint32_t nv = v;
+			if ((hi == 720u || hi == 721u || hi == 1440u || hi == 1441u) && lo < 0x400u) {
+				uint16_t nhi = hi == 720u ? 540u : hi == 721u ? 541u : hi == 1440u ? 1080u : 1081u;
+				nv = ((uint32_t)nhi << 16) | lo;
+			} else if (hi == 3088u && (lo == 720u || lo == 1440u)) {
+				uint16_t nlo = lo == 720u ? 540u : 1080u;
+				nv = (2316u << 16) | nlo;
+			}
+			if (nv != v) {
+				c2q_dsi_wr(dsi, off, nv);
+				IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0[%03x] %08x -> %08x\n", off, v, nv);
+			}
+		}
+		for (unsigned i = 0; i < sizeof(comp_offs) / sizeof(comp_offs[0]); i++) {
+			uint32_t off = comp_offs[i];
+			uint32_t v = c2q_dsi_rd(dsi, off);
+			uint16_t hi = (uint16_t)(v >> 16), lo = (uint16_t)(v & 0xffffu);
+			uint16_t nhi = (hi == 720u) ? 540u : (hi == 1440u) ? 1080u : (hi == 3088u) ? 2316u : hi;
+			uint16_t nlo = (lo == 720u) ? 540u : (lo == 1440u) ? 1080u : (lo == 3088u) ? 2316u : lo;
+			uint32_t nv = ((uint32_t)nhi << 16) | nlo;
+			if (nv != v) {
+				c2q_dsi_wr(dsi, off, nv);
+				IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0[%03x] %08x -> %08x\n", off, v, nv);
+			}
+		}
+	}
+
 	/* Clear both 1080x2316 buffers before latching the new pipe geometry. */
 	if (flip.va[0] != NULL) {
 		bzero(flip.va[0], C2Q_FHD_BYTES);
@@ -446,9 +487,9 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	IOSleep(200);
 	uint32_t df = flip_rd(i1 + FLIP_INTF_FRAME_COUNT) - f0;
 	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: SWITCHED 1080x2316 (vrr120=%u dma=%u) df=%u/200ms ar=%08x "
-	    "flush=%08x dsi_sts=%08x ack=%08x fifo=%08x to=%08x\n",
+	    "flush=%08x pre=%08x/%08x dsi_sts=%08x ack=%08x fifo=%08x to=%08x\n",
 	    want_vrr120, use_dma_long, df, flip_rd(i1 + FLIP_INTF_AUTOREFRESH),
-	    flip_rd(ctl + FLIP_CTL_FLUSH), c2q_dsi_rd(dsi, C2Q_DSI_STATUS),
+	    flip_rd(ctl + FLIP_CTL_FLUSH), pre_sts, pre_fifo, c2q_dsi_rd(dsi, C2Q_DSI_STATUS),
 	    c2q_dsi_rd(dsi, C2Q_DSI_ACK_ERR_STATUS), c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS),
 	    c2q_dsi_rd(dsi, C2Q_DSI_TIMEOUT_STATUS));
 	gC2qFhd120Active = true;
@@ -472,7 +513,7 @@ c2q_fhd120_probe(void)
 	uint32_t i1 = FLIP_INTF(flip.intf);
 	uint32_t pclk0 = 0, mdp = 0, vsync = 0, byte0 = 0, esc0 = 0, ahb = 0, ng_ahb = 0;
 
-	if ((gFhd120 & (1u | 16u | 32u | 64u)) != 0 && flip.dispcc != 0) {
+	if ((gFhd120 & (1u | 16u | 32u | 64u | 1024u)) != 0 && flip.dispcc != 0) {
 		pclk0 = *(volatile uint32_t *)(flip.dispcc + 0x2004u);
 		mdp = *(volatile uint32_t *)(flip.dispcc + 0x200cu);
 		vsync = *(volatile uint32_t *)(flip.dispcc + 0x2024u);
@@ -517,7 +558,7 @@ c2q_fhd120_probe(void)
 			    flip_rd(pb + 0x10), flip_rd(pb + 0x1c), flip_rd(pb + 0x30));
 		}
 	}
-	if ((gFhd120 & (16u | 32u | 64u)) == 0) {
+	if ((gFhd120 & (16u | 32u | 64u | 1024u)) == 0) {
 		return;
 	}
 	if (flip.dispcc == 0 || ((ahb | esc0 | byte0 | pclk0) >> 31) != 0) {
@@ -527,6 +568,24 @@ c2q_fhd120_probe(void)
 	vm_offset_t dsi = ml_io_map(C2Q_DSI0_PHYS, C2Q_DSI0_SIZE);
 	if (dsi == 0) {
 		return;
+	}
+	if ((gFhd120 & 1024u) != 0) {
+		volatile uint32_t *r = (volatile uint32_t *)dsi;
+		uint32_t m3d = FLIP_MDP + 0x83000u;
+		uint32_t dsc0 = FLIP_MDP + 0x80000u;
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0 50..64=%08x %08x %08x %08x %08x %08x b0..c0=%08x %08x %08x %08x %08x\n",
+		    r[0x050 / 4], r[0x054 / 4], r[0x058 / 4], r[0x05c / 4], r[0x060 / 4], r[0x064 / 4],
+		    r[0x0b0 / 4], r[0x0b4 / 4], r[0x0b8 / 4], r[0x0bc / 4], r[0x0c0 / 4]);
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0 2a0..2bc=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    r[0x2a0 / 4], r[0x2a4 / 4], r[0x2a8 / 4], r[0x2ac / 4],
+		    r[0x2b0 / 4], r[0x2b4 / 4], r[0x2b8 / 4], r[0x2bc / 4]);
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: m3d=%08x %08x %08x dsc0_30..48=%08x %08x %08x %08x %08x %08x %08x\n",
+		    flip_rd(m3d + 0x00), flip_rd(m3d + 0x04), flip_rd(m3d + 0x08),
+		    flip_rd(dsc0 + 0x30), flip_rd(dsc0 + 0x34), flip_rd(dsc0 + 0x38), flip_rd(dsc0 + 0x3c),
+		    flip_rd(dsc0 + 0x40), flip_rd(dsc0 + 0x44), flip_rd(dsc0 + 0x48));
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: intf%u_280..29c=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		    flip.intf, flip_rd(i1 + 0x280), flip_rd(i1 + 0x284), flip_rd(i1 + 0x288), flip_rd(i1 + 0x28c),
+		    flip_rd(i1 + 0x290), flip_rd(i1 + 0x294), flip_rd(i1 + 0x298), flip_rd(i1 + 0x29c));
 	}
 	if ((gFhd120 & 16u) != 0) {
 		volatile uint32_t *r = (volatile uint32_t *)dsi;
