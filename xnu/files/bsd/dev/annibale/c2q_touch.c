@@ -81,7 +81,9 @@ extern bool disable_kprintf_output;
 #define SEC_TS_MAX_FINGERS              10u
 #define SEC_TS_MAX_COORD                4095u
 
-#define C2Q_TOUCH_DEFAULT_POLL_US       2000u   /* 500 Hz idle when panel is on */
+#define C2Q_TOUCH_DEFAULT_POLL_US       2000u   /* 500 Hz after recent touch */
+#define C2Q_TOUCH_IDLE_POLL_US          8000u   /* 125 Hz after >1 s idle to save CPU wakeups */
+#define C2Q_TOUCH_IDLE_AFTER_US         1000000ULL
 #define C2Q_TOUCH_ACTIVE_POLL_US        1000u   /* 1000 Hz while touching or within 100 ms */
 #define C2Q_TOUCH_FALLBACK_US           20000u  /* 50 Hz fallback if IRQ stays high */
 #define C2Q_TOUCH_PANEL_OFF_MS          30u
@@ -695,8 +697,14 @@ c2q_touch_thread(void *parameter __unused, wait_result_t result __unused)
 			}
 			thread_block(THREAD_CONTINUE_NULL);
 		} else {
-			uint32_t sleep_us = (c2q_any_finger_down() || (last_active_us != 0ULL && looked - last_active_us < 100000ULL))
-			    ? C2Q_TOUCH_ACTIVE_POLL_US : poll_us;
+			uint32_t sleep_us;
+			if (c2q_any_finger_down() || (last_active_us != 0ULL && looked - last_active_us < 100000ULL)) {
+				sleep_us = C2Q_TOUCH_ACTIVE_POLL_US;
+			} else if (looked - last_active_us >= C2Q_TOUCH_IDLE_AFTER_US) {
+				sleep_us = C2Q_TOUCH_IDLE_POLL_US;
+			} else {
+				sleep_us = poll_us;
+			}
 			delay_for_interval(sleep_us, NSEC_PER_USEC);
 		}
 	}

@@ -104,9 +104,13 @@ static struct {
 	uint32_t changes;
 	uint32_t hot_ticks;
 	uint32_t peak_busy;
+	uint64_t busy_sum;
+	uint32_t busy_ticks;
 	int32_t last_temp;
 	int32_t peak_temp;
 } c2q_dom[C2Q_DOMAINS];
+
+static int32_t c2q_hot_tenths = C2Q_HOT_TENTHS;
 
 static vm_offset_t c2q_tsens0_base;
 static vm_offset_t c2q_tsens1_base;
@@ -337,7 +341,7 @@ c2q_perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool 
 		pd->hot_step_ticks = 0u;
 		pd->cool_ticks = 0u;
 		pd->hot_ticks++;
-	} else if (t >= C2Q_HOT_TENTHS) {
+	} else if (t >= c2q_hot_tenths) {
 		pd->cool_ticks = 0u;
 		pd->hot_ticks++;
 		if (++pd->hot_step_ticks >= C2Q_HOT_TICKS) {
@@ -386,19 +390,22 @@ c2q_report_window(void)
 			continue;
 		}
 		uint32_t hw_mhz = c2q_epss_current_khz(d) / 1000u;
+		uint32_t avg_busy = pd->busy_ticks ? (uint32_t)(pd->busy_sum / pd->busy_ticks) : 0u;
 		int32_t pk = pd->peak_temp;
 		if (pk == C2Q_NO_READING) {
-			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u busy=%u%% temp=none\n",
+			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u avg=%u%% peak_busy=%u%% temp=none\n",
 			    d, c2q_dom_cfg[d].name, hw_mhz, pd->khz[pd->now] / 1000u, pd->changes, pd->hot_ticks,
-			    pd->peak_busy / 10u);
+			    avg_busy / 10u, pd->peak_busy / 10u);
 		} else {
-			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u busy=%u%% peak=%d.%d C lim=%u MHz\n",
+			c2q_cf_say("c2q_cpufreq: dom%u %s hw=%u MHz tgt=%u MHz chg=%u hot=%u avg=%u%% peak_busy=%u%% peak=%d.%d C lim=%u MHz\n",
 			    d, c2q_dom_cfg[d].name, hw_mhz, pd->khz[pd->now] / 1000u, pd->changes, pd->hot_ticks,
-			    pd->peak_busy / 10u, pk / 10, (pk < 0 ? -pk : pk) % 10, pd->khz[pd->limit] / 1000u);
+			    avg_busy / 10u, pd->peak_busy / 10u, pk / 10, (pk < 0 ? -pk : pk) % 10, pd->khz[pd->limit] / 1000u);
 		}
 		pd->changes = 0u;
 		pd->hot_ticks = 0u;
 		pd->peak_busy = 0u;
+		pd->busy_sum = 0ULL;
+		pd->busy_ticks = 0u;
 		pd->peak_temp = C2Q_NO_READING;
 	}
 	c2q_cf_say("c2q_cpufreq: aux temps gpu0=%s%d.%d C ddr=%s%d.%d C\n",
@@ -413,6 +420,12 @@ c2q_governor_thread(void *arg __unused, wait_result_t wr __unused)
 	uint64_t idle_before[C2Q_MAX_CORES] = { 0 };
 	uint64_t then = mach_absolute_time(), boost_abs, down_abs, report_ns = 0;
 
+	uint32_t hot_arg = 0u;
+	if (PE_parse_boot_argn("cpufreq_hot", &hot_arg, sizeof(hot_arg)) && hot_arg >= 700u && hot_arg <= 840u) {
+		c2q_hot_tenths = (int32_t)hot_arg;
+	} else {
+		c2q_hot_tenths = 810;
+	}
 	nanoseconds_to_absolutetime((uint64_t)C2Q_BOOST_MS * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime((uint64_t)C2Q_DOWN_MS * NSEC_PER_MSEC, &down_abs);
 
@@ -456,6 +469,8 @@ c2q_governor_thread(void *arg __unused, wait_result_t wr __unused)
 			if (!pd->ours || !pd->known) {
 				continue;
 			}
+			pd->busy_sum += busy[d];
+			pd->busy_ticks++;
 			if (busy[d] > pd->peak_busy) {
 				pd->peak_busy = busy[d];
 			}

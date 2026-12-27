@@ -1,67 +1,175 @@
 /*
- * SM-N9860 (c2q / SM8250-AB) Broadcom BCM4375 Bluetooth probe skeleton (boot-arg c2q_bt=1, default 0).
+ * SM-N9860 (c2q / SM8250-AB) Broadcom BCM4375 Bluetooth bring-up (boot-arg c2q_bt=0..3).
  *
- * Verified live.dtb topology:
- *   - UART: qup_uart@998000 (qupv3_0 SE6, FIFO mode, SPI 607, gpio16..19 qup6)
- *   - Control GPIOs: bt-reset=GPIO76, bt-wake=GPIO124, bt-host-wake=GPIO142
- *   - Integrates with annibale_bt_ios.c (/dev/uart.bluetooth + Skywalk nexus) once .hcd fw is available.
- *
- * Firmware files required from One UI 9 (/vendor/firmware/): BCM4375*.hcd.
+ *   c2q_bt=1: read-only TLMM (correct NORTH/SOUTH tiles) + safe SE6 clock/fw_rev probe
+ *   c2q_bt=2: enable SE6 clocks, pulse GPIO76 bt-reset, UART 115200 16x, HCI_Reset + Read_Local_Version
+ *   c2q_bt=3: load fw/bcm4375B1_*.hcd (c2q_bt_fw=murata|semco|semco_sem, default semco),
+ *             optional 3 Mbaud (c2q_bt_baud=3000000), serve /dev/uart.bluetooth + Skywalk for bluetoothd
  */
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
 #include <sys/systm.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void annibale_bt_ios_early(void);
-extern void annibale_bt_ios_ended(void);
+#include "annibale_bt_private.h"
+#include "c2q_bt_uart.inc"
 
-#define C2Q_BT_UART_PHYS        0x00998000UL
-#define C2Q_BT_UART_SIZE        0x4000UL
-#define C2Q_GENI_FW_REVISION_RO 0x068u
-#define C2Q_TLMM_PHYS           0x0f100000UL
-#define C2Q_TLMM_SIZE           0x00100000UL
-#define C2Q_BT_RST_GPIO         76u
-#define C2Q_BT_WAKE_GPIO        124u
-#define C2Q_BT_HOST_WAKE_GPIO   142u
+extern kern_return_t thread_terminate(thread_t thread);
 
-static inline uint32_t
-c2q_bt_rd32(vm_offset_t base, uint32_t off)
+static void
+c2q_bt_worker(void *arg, wait_result_t wr __unused)
 {
-	return *(volatile uint32_t *)(base + off);
+	uint32_t enable = (uint32_t)(uintptr_t)arg;
+
+	if (enable >= 3u) {
+		annibale_bt_ios_set_uart_ops(&c2q_bt_uart_ops);
+		annibale_bt_ios_early();
+	}
+	if (!c2q_bt_clocks_enable()) {
+		if (enable >= 3u) {
+			annibale_bt_ios_ended();
+		}
+		thread_terminate(current_thread());
+		return;
+	}
+	uint32_t rev = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_FW_REV_RO);
+	uint32_t proto = (rev >> 8) & 0xffu;
+	uint32_t if_dis = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_IF_DISABLE_RO);
+	printf("c2q_bt: SE6 fw_rev=%#x proto=%u if_dis=%#x\n", rev, proto, if_dis);
+	if (proto != 2u || (if_dis & 1u) != 0u) {
+		printf("c2q_bt: SE6 is not FIFO UART\n");
+		if (enable >= 3u) {
+			annibale_bt_ios_ended();
+		}
+		thread_terminate(current_thread());
+		return;
+	}
+	/* Configure qup6 UART pins (GPIO16..19 NORTH) and pulse BCM4375 reset (GPIO76) + wake (GPIO124). */
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_CTS, C2Q_BT_FUNC_QUP6, 1u, 2u, false, false);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_RFR, C2Q_BT_FUNC_QUP6, 0u, 2u, true, false);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_TX,  C2Q_BT_FUNC_QUP6, 0u, 2u, true, true);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_RX,  C2Q_BT_FUNC_QUP6, 3u, 2u, false, false);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_WAKE_GPIO, 0u, 0u, 2u, true, true);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, false);
+	IOSleep(50);
+	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, true);
+	IOSleep(150);
+
+	uint32_t cts = 0u;
+	(void)PE_parse_boot_argn("c2q_bt_cts", &cts, sizeof(cts));
+	if (!c2q_bt_uart_hw_init(cts != 0u)) {
+		printf("c2q_bt: SE6 UART init failed\n");
+		if (enable >= 3u) {
+			annibale_bt_ios_ended();
+		}
+		thread_terminate(current_thread());
+		return;
+	}
+	static const uint8_t cmd_reset[3] = { 0x03u, 0x0cu, 0x00u };
+	static const uint8_t cmd_ver[3] = { 0x01u, 0x10u, 0x00u };
+	static const uint8_t cmd_bda[3] = { 0x09u, 0x10u, 0x00u };
+	uint8_t ev[32];
+	uint32_t ev_len = 0u;
+	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+		printf("c2q_bt: HCI_Reset did not answer at 115200 (cts=%u)\n", cts);
+		if (enable >= 3u) {
+			annibale_bt_ios_ended();
+		}
+		thread_terminate(current_thread());
+		return;
+	}
+	if (c2q_bt_hci_cmd(cmd_ver, sizeof(cmd_ver), ev, sizeof(ev), &ev_len, 500u) && ev_len >= 15u) {
+		uint16_t mfg = (uint16_t)(ev[11] | ((uint16_t)ev[12] << 8));
+		uint16_t sub = (uint16_t)(ev[13] | ((uint16_t)ev[14] << 8));
+		printf("c2q_bt: HCI OK hci_ver=%u mfg=%#x sub=%#x\n", ev[7], mfg, sub);
+	}
+	if (enable < 3u) {
+		thread_terminate(current_thread());
+		return;
+	}
+	char fw_sel[32] = "semco";
+	(void)PE_parse_boot_arg_str("c2q_bt_fw", fw_sel, sizeof(fw_sel));
+	const char *fw_file = "bcm4375B1_semco.hcd";
+	if (strcmp(fw_sel, "murata") == 0) {
+		fw_file = "bcm4375B1_murata.hcd";
+	} else if (strcmp(fw_sel, "semco_sem") == 0) {
+		fw_file = "bcm4375B1_semco_sem.hcd";
+	}
+	if (!c2q_bt_load_hcd(fw_file)) {
+		annibale_bt_ios_ended();
+		thread_terminate(current_thread());
+		return;
+	}
+	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+		printf("c2q_bt: post-patch HCI_Reset failed\n");
+		annibale_bt_ios_ended();
+		thread_terminate(current_thread());
+		return;
+	}
+	uint32_t want_baud = 115200u;
+	(void)PE_parse_boot_argn("c2q_bt_baud", &want_baud, sizeof(want_baud));
+	if (want_baud == 3000000u) {
+		/* Broadcom Update_UART_Baud_Rate (0xfc18): 0, 0, little-endian 32-bit baud. */
+		uint8_t cmd_baud[9] = { 0x18u, 0xfcu, 0x06u, 0x00u, 0x00u,
+			(uint8_t)(want_baud), (uint8_t)(want_baud >> 8),
+			(uint8_t)(want_baud >> 16), (uint8_t)(want_baud >> 24) };
+		if (c2q_bt_hci_cmd(cmd_baud, sizeof(cmd_baud), ev, sizeof(ev), &ev_len, 500u)) {
+			c2q_bt_flow_control(false);
+			IOSleep(5);
+			bool ok = c2q_bt_set_baud(want_baud);
+			c2q_bt_flow_control(true);
+			printf("c2q_bt: switched UART to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+		}
+	}
+	uint8_t bd_addr[6] = { 0 };
+	if (c2q_bt_hci_cmd(cmd_bda, sizeof(cmd_bda), ev, sizeof(ev), &ev_len, 500u) && ev_len >= 13u) {
+		/* HCI returns BD_ADDR LSB-first; store MSB-first for AnnibaleBTSetAddress(). */
+		for (unsigned i = 0; i < 6u; i++) {
+			bd_addr[i] = ev[12u - i];
+		}
+		printf("c2q_bt: BD_ADDR %02x:%02x:%02x:%02x:%02x:%02x\n",
+		    bd_addr[0], bd_addr[1], bd_addr[2], bd_addr[3], bd_addr[4], bd_addr[5]);
+	}
+	g_c2q_bt.ready = true;
+	annibale_bt_ios_serve(bd_addr);
+	thread_terminate(current_thread());
 }
 
 void
 c2q_bt_init(void)
 {
 	uint32_t enable = 0;
+	thread_t th;
 
 	PE_parse_boot_argn("c2q_bt", &enable, sizeof(enable));
 	if (enable == 0) {
 		return;
 	}
-	vm_offset_t tlmm = ml_io_map(C2Q_TLMM_PHYS, C2Q_TLMM_SIZE);
-	if (tlmm == 0) {
-		printf("c2q_bt: TLMM map failed\n");
+	g_c2q_bt.gcc0 = ml_io_map(C2Q_GCC_PHYS, 0x1000UL);
+	g_c2q_bt.gcc17 = ml_io_map(C2Q_GCC_PHYS + 0x17000UL, 0x1000UL);
+	g_c2q_bt.gcc52 = ml_io_map(C2Q_GCC_PHYS + 0x52000UL, 0x1000UL);
+	g_c2q_bt.north = ml_io_map(C2Q_TLMM_NORTH_PHYS, C2Q_TLMM_SIZE);
+	g_c2q_bt.south = ml_io_map(C2Q_TLMM_SOUTH_PHYS, C2Q_TLMM_SIZE);
+	g_c2q_bt.se = ml_io_map(C2Q_BT_UART_PHYS, C2Q_BT_UART_SIZE);
+	if (!g_c2q_bt.gcc0 || !g_c2q_bt.gcc17 || !g_c2q_bt.gcc52 ||
+	    !g_c2q_bt.north || !g_c2q_bt.south || !g_c2q_bt.se) {
+		printf("c2q_bt: MMIO map failed\n");
 		return;
 	}
-	uint32_t rst = c2q_bt_rd32(tlmm, 0x1000u * C2Q_BT_RST_GPIO);
-	uint32_t wake = c2q_bt_rd32(tlmm, 0x1000u * C2Q_BT_WAKE_GPIO);
-	uint32_t hwake = c2q_bt_rd32(tlmm, 0x1000u * C2Q_BT_HOST_WAKE_GPIO);
-	uint32_t rev = 0;
-	if (enable >= 2) {
-		vm_offset_t uart = ml_io_map(C2Q_BT_UART_PHYS, C2Q_BT_UART_SIZE);
-		if (uart != 0) {
-			rev = c2q_bt_rd32(uart, C2Q_GENI_FW_REVISION_RO);
-		}
+	uint32_t rst = c2q_bt_rd(g_c2q_bt.north, 0x1000u * C2Q_BT_RST_GPIO);
+	uint32_t wake = c2q_bt_rd(g_c2q_bt.north, 0x1000u * C2Q_BT_WAKE_GPIO);
+	uint32_t hwake = c2q_bt_rd(g_c2q_bt.south, 0x1000u * C2Q_BT_HOST_WAKE_GPIO);
+	bool clks = c2q_bt_clocks_running();
+	uint32_t rev = clks ? c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_FW_REV_RO) : 0u;
+	printf("c2q_bt: BCM4375 probe se6=%#x clks=%u fw_rev=%#x rst76=%#x wake124=%#x hwake142=%#x\n",
+	    (uint32_t)C2Q_BT_UART_PHYS, clks ? 1u : 0u, rev, rst, wake, hwake);
+	if (enable < 2u) {
+		return;
 	}
-	printf("c2q_bt: BCM4375 probe se6=%#x fw_rev=%#x rst76=%#x wake124=%#x hwake142=%#x (awaiting .hcd fw)\n",
-	    (uint32_t)C2Q_BT_UART_PHYS, rev, rst, wake, hwake);
-	if (enable >= 3) {
-		/* Register BT character/Skywalk endpoints and end immediately with ENXIO (no fw yet). */
-		annibale_bt_ios_early();
-		annibale_bt_ios_ended();
+	if (kernel_thread_start(c2q_bt_worker, (void *)(uintptr_t)enable, &th) == KERN_SUCCESS) {
+		thread_set_thread_name(th, "c2q-bt-init");
+		thread_deallocate(th);
 	}
 }

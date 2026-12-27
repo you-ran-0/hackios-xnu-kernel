@@ -585,15 +585,10 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 				}
 				volatile uint32_t *slots = (volatile uint32_t *)page_kva;
 				uint32_t words = (uint32_t)(PAGE_SIZE >> 2);
-				uint64_t dirty[64];
+				uint64_t dirty_lines[4] = { 0ULL, 0ULL, 0ULL, 0ULL };
 				bool batched = (words <= 4096u);
-				if (batched) {
-					for (uint32_t w = 0; w < 64u; w++) {
-						dirty[w] = 0ULL;
-					}
-				}
 				for (uint32_t i = 0; i < words; i++) {
-					uint32_t cur = __atomic_load_n(&slots[i], __ATOMIC_ACQUIRE);
+					uint32_t cur = __atomic_load_n(&slots[i], __ATOMIC_RELAXED);
 					struct non_pac_decoded d2 = non_pac_decode(cur);
 					if (d2.action != NON_PAC_REWRITE) {
 						continue;
@@ -602,9 +597,13 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 					    d2.kind == NON_PAC_KIND_BR ||
 					    d2.kind == NON_PAC_KIND_BLR);
 					if (!allow && batch_mode >= 2u &&
-					    ((d2.kind == NON_PAC_KIND_PAC_DATA1 && ((cur >> 12) & 1u) == 0u) ||
+					    ((d2.kind == NON_PAC_KIND_PAC_DATA1 &&
+					      (batch_mode >= 3u || ((cur >> 12) & 1u) == 0u)) ||
 					    d2.kind == NON_PAC_KIND_XPAC)) {
-						/* PAC* and XPAC* are pure NOPs on non-PAC hardware; skip AUT* (bit 12 == 1). */
+						/*
+						 * Mode 2 skips AUT (bit 12 == 1) conservatively; mode 3 also batches
+						 * AUT in pages whose PAC and XPAC instructions are rewritten in place.
+						 */
 						allow = true;
 					}
 					if (!allow) {
@@ -613,8 +612,9 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 					__atomic_store_n(&slots[i], d2.replacement, __ATOMIC_RELEASE);
 					uint64_t off = (uint64_t)i << 2;
 					if (batched) {
-						__asm__ volatile ("dc cvau, %0" :: "r" (page_kva + off) : "memory");
-						dirty[i >> 6] |= (1ULL << (i & 63u));
+						/* Deduplicate D-clean / I-inval per 64-byte cache line (16 insns/line). */
+						uint32_t line = i >> 4;
+						dirty_lines[line >> 6] |= (1ULL << (line & 63u));
 					} else {
 						__asm__ volatile (
 							"dc cvau, %0\n"
@@ -627,17 +627,23 @@ xnu_non_pac_rewrite_page(uint64_t pc_untagged, uint32_t batch_mode)
 				}
 				if (count > 0u) {
 					if (batched) {
-						__asm__ volatile ("dsb ish" ::: "memory");
-						for (uint32_t w = 0; w < 64u; w++) {
-							uint64_t bits = dirty[w];
-							if (!bits) {
-								continue;
+						for (uint32_t w = 0; w < 4u; w++) {
+							uint64_t bits = dirty_lines[w];
+							while (bits != 0ULL) {
+								uint32_t b = (uint32_t)__builtin_ctzll(bits);
+								bits &= bits - 1ULL;
+								uint64_t off = (uint64_t)((w << 6) | b) << 6;
+								__asm__ volatile ("dc cvau, %0" :: "r" (page_kva + off) : "memory");
 							}
-							for (uint32_t b = 0; b < 64u; b++) {
-								if (bits & (1ULL << b)) {
-									uint64_t off = (uint64_t)((w << 6) | b) << 2;
-									__asm__ volatile ("ic ivau, %0" :: "r" (page_uva + off) : "memory");
-								}
+						}
+						__asm__ volatile ("dsb ish" ::: "memory");
+						for (uint32_t w = 0; w < 4u; w++) {
+							uint64_t bits = dirty_lines[w];
+							while (bits != 0ULL) {
+								uint32_t b = (uint32_t)__builtin_ctzll(bits);
+								bits &= bits - 1ULL;
+								uint64_t off = (uint64_t)((w << 6) | b) << 6;
+								__asm__ volatile ("ic ivau, %0" :: "r" (page_uva + off) : "memory");
 							}
 						}
 					}

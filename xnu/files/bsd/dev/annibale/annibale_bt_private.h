@@ -45,6 +45,20 @@ void annibale_bt_hex(const char *what, const uint8_t *data, uint32_t length);
 /* Hold RFR inactive during a controller baud transition, then restore automatic flow control. */
 void annibale_bt_uart_flow_control(bool enabled);
 
+struct annibale_bt_uart_ops {
+	uint32_t (*poll)(void);
+	const uint8_t *(*rx)(uint32_t *length);
+	void (*take)(uint32_t length);
+	bool (*write)(const uint8_t *data, uint32_t length);
+	uint32_t (*get_baud)(void);
+	bool (*set_baud)(uint32_t baud);
+	void (*flow_control)(bool enabled);
+	void (*enable_irq)(void);
+	void (*unmask_irq)(void);
+};
+
+/* Optional transport override (NULL keeps K90's SE14 UART defaults untouched). */
+void annibale_bt_ios_set_uart_ops(const struct annibale_bt_uart_ops *ops);
 /* bt=4 (annibale_bt_ios.c): /dev/uart.bluetooth, com.apple.uart.sk.bluetooth and the Skywalk nexus for bluetoothd */
 void annibale_bt_ios_early(void);
 void annibale_bt_ios_serve(const uint8_t addr[6]);

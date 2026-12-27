@@ -814,23 +814,39 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 		return false;
 	}
 
-	/* Exact Linux v6.14 a650_build_bw_table() */
+	/*
+	 * Dynamic CMD DB BCM lookup + LPDDR5 active vote (matching UniXNU-sm8250-common A650Gmu.c).
+	 * Note20U live CMD DB resolves CN0 to 0x50074 (not hardcoded 0x500a4).
+	 */
+	uint32_t gpu_bw = 1u;
+	(void)PE_parse_boot_argn("gpu_bw", &gpu_bw, sizeof(gpu_bw));
+	uint32_t mc0 = c->bcm_mc0 ? c->bcm_mc0 : 0x50000u;
+	uint32_t sh0 = c->bcm_sh0 ? c->bcm_sh0 : 0x50004u;
+	uint32_t acv = c->bcm_acv ? c->bcm_acv : 0x5007cu;
+	uint32_t cn0 = c->bcm_cn0 ? c->bcm_cn0 : 0x50074u;
 	struct c2q_hfi_bw_table bw;
 	memset(&bw, 0, sizeof(bw));
-	bw.bw_level_num = 1u;
+	bw.bw_level_num = (gpu_bw != 0u) ? 2u : 1u;
 	bw.ddr_cmds_num = 3u;
 	bw.ddr_wait_bitmask = 0x01u;
-	bw.ddr_cmds_addrs[0] = 0x50000u;
-	bw.ddr_cmds_addrs[1] = 0x50004u;
-	bw.ddr_cmds_addrs[2] = 0x5007cu;
+	bw.ddr_cmds_addrs[0] = mc0;
+	bw.ddr_cmds_addrs[1] = sh0;
+	bw.ddr_cmds_addrs[2] = acv;
 	bw.ddr_cmds_data[0][0] = 0x40000000u;
 	bw.ddr_cmds_data[0][1] = 0x40000000u;
 	bw.ddr_cmds_data[0][2] = 0x40000000u;
+	if (gpu_bw != 0u) {
+		bw.ddr_cmds_data[1][0] = 0x60000000u | (0x3fffu << 14) | 0x3fffu;
+		bw.ddr_cmds_data[1][1] = 0x60000000u | (0x3fffu << 14) | 0x3fffu;
+		bw.ddr_cmds_data[1][2] = 0x60000008u;
+	}
 	bw.cnoc_cmds_num = 1u;
 	bw.cnoc_wait_bitmask = 0x01u;
-	bw.cnoc_cmds_addrs[0] = 0x500a4u;
+	bw.cnoc_cmds_addrs[0] = cn0;
 	bw.cnoc_cmds_data[0][0] = 0x40000000u;
 	bw.cnoc_cmds_data[1][0] = 0x60000001u;
+	c2q_gpu_say("c2q_adreno6: s4 BW_TABLE lvls=%u mc0=%#x sh0=%#x acv=%#x cn0=%#x\n",
+	    bw.bw_level_num, mc0, sh0, acv, cn0);
 	if (!hfi_send_msg(c, C2Q_HFI_H2F_MSG_BW_TABLE, &bw, sizeof(bw), "BW_TABLE")) {
 		return false;
 	}
@@ -1174,6 +1190,7 @@ c2q_a650_stage5_gx_zap(struct c2q_a650_ctx *c)
 	/* Linux a6xx_set_cp_protect(): LAST_SPAN_INF_RANGE targets slot count_max - 1 (47 on A650). */
 	g_wr(c->kgsl, A6_CP_PROTECT(47u), a650_protect[nprot - 1u]);
 	g_wr(c->kgsl, A6_CP_APRIV_CNTL, (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1));
+	g_wr(c->kgsl, A6_RB_DBG_ECO_CNTL, 0x04100000u);
 	g_wr(c->kgsl, A6_RBBM_INT_0_MASK, 0u);
 
 	/* 6. Configure GPU SMMU aperture (adreno_hw_init) and load a650_sqe.fw (skip 4-byte header!) */
@@ -1320,9 +1337,12 @@ c2q_a650_stage7_service(struct c2q_a650_ctx *c)
 	(void)PE_parse_boot_argn("gpu_hz_idx", &hz_idx, sizeof(hz_idx));
 	if (hz_idx < 1u) hz_idx = 1u;
 	if (hz_idx > 7u) hz_idx = 7u;
-	if (c2q_a650_hfi_set_freq(c, hz_idx, 0u)) {
-		c2q_gpu_say("c2q_adreno6: s7 GPU freq voted idx=%u (%u MHz)\n",
-		    hz_idx, c2q_a650_gpu_hz[hz_idx] / 1000000u);
+	uint32_t gpu_bw = 1u;
+	(void)PE_parse_boot_argn("gpu_bw", &gpu_bw, sizeof(gpu_bw));
+	uint32_t bw_idx = (gpu_bw != 0u) ? 1u : 0u;
+	if (c2q_a650_hfi_set_freq(c, hz_idx, bw_idx)) {
+		c2q_gpu_say("c2q_adreno6: s7 GPU freq voted idx=%u (%u MHz) bw=%u\n",
+		    hz_idx, c2q_a650_gpu_hz[hz_idx] / 1000000u, bw_idx);
 	} else {
 		c2q_gpu_say("c2q_adreno6: s7 warning: freq idx=%u vote failed, keeping %u MHz\n",
 		    hz_idx, c2q_a650_gpu_hz[c->gpu_freq_idx] / 1000000u);

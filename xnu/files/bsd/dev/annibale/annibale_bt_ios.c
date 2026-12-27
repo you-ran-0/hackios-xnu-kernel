@@ -52,6 +52,23 @@ static uint8_t bt_h4_type;
 static uint32_t bt_h4_hdr_pos, bt_h4_rem, bt_h4_len_lo;
 static bool bt_h4_discard;
 static lck_mtx_t *bt_ring_lock;
+static const struct annibale_bt_uart_ops *bt_uart_ops;
+
+static inline uint32_t btu_poll(void) { return bt_uart_ops ? bt_uart_ops->poll() : annibale_bt_uart_poll(); }
+static inline const uint8_t *btu_rx(uint32_t *len) { return bt_uart_ops ? bt_uart_ops->rx(len) : annibale_bt_uart_rx(len); }
+static inline void btu_take(uint32_t len) { if (bt_uart_ops) bt_uart_ops->take(len); else annibale_bt_uart_take(len); }
+static inline bool btu_write(const uint8_t *d, uint32_t len) { return bt_uart_ops ? bt_uart_ops->write(d, len) : annibale_bt_uart_write(d, len); }
+static inline uint32_t btu_get_baud(void) { return bt_uart_ops ? bt_uart_ops->get_baud() : annibale_bt_uart_get_baud(); }
+static inline bool btu_set_baud(uint32_t b) { return bt_uart_ops ? bt_uart_ops->set_baud(b) : annibale_bt_uart_set_baud(b); }
+static inline void btu_flow_control(bool en) { if (bt_uart_ops) bt_uart_ops->flow_control(en); else annibale_bt_uart_flow_control(en); }
+static inline void btu_enable_irq(void) { if (bt_uart_ops) bt_uart_ops->enable_irq(); else annibale_bt_uart_enable_irq(); }
+static inline void btu_unmask_irq(void) { if (bt_uart_ops) bt_uart_ops->unmask_irq(); else annibale_bt_uart_unmask_irq(); }
+
+void
+annibale_bt_ios_set_uart_ops(const struct annibale_bt_uart_ops *ops)
+{
+	bt_uart_ops = ops;
+}
 static struct selinfo bt_sel;
 static int bt_serving;
 static int bt_ended;                    /* the bring-up thread finished without serving: nothing will come */
@@ -219,9 +236,9 @@ bt_ring_fill(void)
 	bool send_wake_ack = false;
 	uint32_t polled;
 
-	polled = annibale_bt_uart_poll();
+	polled = btu_poll();
 	bt_stat_wire_rx_bytes += polled;
-	rx = annibale_bt_uart_rx(&have);
+	rx = btu_rx(&have);
 	uint32_t consumed = 0;
 	while (consumed < have && (bt_h4_discard || bt_ring_staged - bt_ring_out < BT_RING)) {
 		uint8_t b = rx[consumed++];
@@ -298,12 +315,12 @@ bt_ring_fill(void)
 		bt_stat_bad_h4++;
 	}
 	if (consumed != 0) {
-		annibale_bt_uart_take(consumed);
+		btu_take(consumed);
 	}
 	if (send_wake_ack) {
 		uint8_t ack = IBS_WAKE_ACK;
 
-		(void)annibale_bt_uart_write(&ack, 1);
+		(void)btu_write(&ack, 1);
 	}
 }
 
@@ -314,7 +331,7 @@ bt_wake_locked(void)
 		uint8_t wake = IBS_WAKE_IND;
 
 		bt_ibs_asleep = false;
-		(void)annibale_bt_uart_write(&wake, 1);
+		(void)btu_write(&wake, 1);
 	}
 }
 
@@ -327,7 +344,7 @@ bt_uart_send_locked(const uint8_t *data, uint32_t len)
 		return EBUSY;
 	}
 	bt_wake_locked();
-	bool ok = annibale_bt_uart_write(data, len);
+	bool ok = btu_write(data, len);
 	if (ok) {
 		bt_stat_wire_tx_bytes += len;
 	}
@@ -400,7 +417,7 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    "irq_events=%llu pumps=%llu last_opcode=%#x last_status=%#x "
 	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu",
 	    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE), __atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE), session,
-	    annibale_bt_uart_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
+	    btu_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
 	    (unsigned long long)wire_tx_bytes, (unsigned long long)wire_rx_bytes, (unsigned long long)rx_frames,
 	    (unsigned long long)local_replies, (unsigned long long)bad_h4, (unsigned long long)stale_bytes,
 	    (unsigned long long)session_drops, (unsigned long long)rx_attach_fail,
@@ -757,8 +774,8 @@ bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
 	}
 	bt_wake_locked();
 	bt_ring_fill();
-	(void)annibale_bt_uart_poll();
-	(void)annibale_bt_uart_rx(&have);
+	(void)btu_poll();
+	(void)btu_rx(&have);
 	if (have != 0) {
 		/* Existing UART bytes still awaiting framing cannot belong to this command. */
 		lck_mtx_unlock(bt_ring_lock);
@@ -767,24 +784,24 @@ bt_change_baud(const uint8_t *packet, uint32_t n, uint32_t baud)
 	bt_baud_skip_partial = bt_ring_in != bt_ring_staged;
 	bt_baud_status = -1;
 	bt_baud_owner = BAUD_WAITING;
-	uint32_t old_baud = annibale_bt_uart_get_baud();
+	uint32_t old_baud = btu_get_baud();
 	bool change = baud != old_baud;
 	if (change) {
-		annibale_bt_uart_flow_control(false);
+		btu_flow_control(false);
 	}
-	bool sent = annibale_bt_uart_write(packet, n);
+	bool sent = btu_write(packet, n);
 	bt_ring_fill();
 	if (change) {
 		/* WCN7850 may return Command Complete at the new rate. Keep RFR deasserted
 		 * until the host clock is ready, as in select_download_rate(). */
 		if (sent && bt_baud_status <= 0) {
 			delay_for_interval(5, NSEC_PER_MSEC);
-			clock_ok = annibale_bt_uart_set_baud(baud);
+			clock_ok = btu_set_baud(baud);
 			if (!clock_ok) {
-				(void)annibale_bt_uart_set_baud(old_baud);
+				(void)btu_set_baud(old_baud);
 			}
 		}
-		annibale_bt_uart_flow_control(true);
+		btu_flow_control(true);
 	}
 	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
 	bt_ring_fill();
@@ -962,7 +979,7 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 		}
 
 		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
-		annibale_bt_uart_unmask_irq();
+		btu_unmask_irq();
 		if (__atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE) != seen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
@@ -1168,7 +1185,7 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 	}
 	extern void AnnibaleBTSetPowerState(bool on);
 	AnnibaleBTSetPowerState(true);
-	AnnibaleBTSetTransportSpeed(annibale_bt_uart_get_baud());
+	AnnibaleBTSetTransportSpeed(btu_get_baud());
 	lck_mtx_lock(bt_ring_lock);
 	bt_ring_fill();
 	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
@@ -1177,6 +1194,6 @@ annibale_bt_ios_serve(const uint8_t addr[6])
 		thread_set_thread_name(thread, "bt-uart-pump");
 		thread_deallocate(thread);
 	}
-	annibale_bt_uart_enable_irq();
+	btu_enable_irq();
 	bt_say("bt: /dev/uart.bluetooth and com.apple.uart.sk.bluetooth serving; iOS's bluetoothd drives the chip now\n");
 }

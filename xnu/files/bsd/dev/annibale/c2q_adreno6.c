@@ -146,6 +146,15 @@ c2q_probe_cmd_db(struct c2q_a650_ctx *c)
 				    (uint32_t)sl->data_offset + ents[i].offset + sizeof(struct c2q_bcm_db) <= C2Q_CMD_DB_SIZE - 0x100u) {
 					struct c2q_bcm_db bcm;
 					memcpy(&bcm, at, sizeof(bcm));
+					if (strcmp(name, "MC0") == 0) {
+						c->bcm_mc0 = ents[i].address;
+					} else if (strcmp(name, "SH0") == 0) {
+						c->bcm_sh0 = ents[i].address;
+					} else if (strcmp(name, "ACV") == 0) {
+						c->bcm_acv = ents[i].address;
+					} else if (strcmp(name, "CN0") == 0) {
+						c->bcm_cn0 = ents[i].address;
+					}
 					c2q_gpu_say("c2q_adreno6: bcm '%s' addr=%#x unit=%u width=%u vcd=%u\n",
 					    name, ents[i].address, bcm.unit, bcm.width, bcm.vcd);
 				}

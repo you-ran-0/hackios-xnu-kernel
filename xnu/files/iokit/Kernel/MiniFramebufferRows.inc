@@ -268,6 +268,9 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	bzero(m, sizeof(*m));
 	m->gw = gw;
 	m->gh = gh;
+	if (annibale_platform_is_c2q()) {
+		return;
+	}
 	if (!fb_island_shape_for_display(fWidth, fHeight, &shape) || !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
 		return;
 	}

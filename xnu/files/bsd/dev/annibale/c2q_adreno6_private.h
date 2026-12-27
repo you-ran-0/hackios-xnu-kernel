@@ -279,6 +279,7 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define A6_GBIF_QSB_SIDE3               A6_REG(0x3c06)
 #define A6_GBIF_HALT                    A6_REG(0x3c45)
 #define A6_GRAS_ADDR_MODE_CNTL          A6_REG(0x8601)
+#define A6_RB_DBG_ECO_CNTL              A6_REG(0x8e04)
 #define A6_RB_ADDR_MODE_CNTL            A6_REG(0x8e05)
 #define A6_RB_NC_MODE_CNTL              A6_REG(0x8e08)
 #define A6_VPC_ADDR_MODE_CNTL           A6_REG(0x9601)
@@ -377,6 +378,7 @@ struct c2q_a650_ctx {
 
 	uint16_t gfx_lvls[C2Q_MAX_LEVELS], cx_lvls[C2Q_MAX_LEVELS], mx_lvls[C2Q_MAX_LEVELS];
 	uint32_t gfx_cnt, cx_cnt, mx_cnt;
+	uint32_t bcm_mc0, bcm_sh0, bcm_acv, bcm_cn0;
 
 	struct c2q_smmu_space gmu_sp, gpu_sp;
 	struct c2q_gpu_buf gmu_icache, gmu_dummy, gmu_hfi, gmu_log;
