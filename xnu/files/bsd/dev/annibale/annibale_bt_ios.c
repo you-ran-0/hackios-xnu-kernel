@@ -33,6 +33,23 @@
 #include <os/atomic_private.h>
 #include "annibale_bt_private.h"
 
+extern bool annibale_platform_is_c2q(void);
+
+static bool
+bt_is_pair_cmd(uint32_t op)
+{
+	return op == 0x0405u || (op >= 0x040bu && op <= 0x040eu) ||
+	       op == 0x0411u || op == 0x0413u || (op >= 0x042bu && op <= 0x0434u);
+}
+
+static bool
+bt_is_pair_evt(uint8_t ev)
+{
+	return ev == 0x03u || ev == 0x05u || ev == 0x06u || ev == 0x07u ||
+	       ev == 0x16u || ev == 0x17u || ev == 0x18u ||
+	       (ev >= 0x31u && ev <= 0x36u) || ev == 0x3bu;
+}
+
 extern void AnnibaleBTStart(const char *bsdname, const uint8_t *address);
 extern void AnnibaleBTSetAddress(const uint8_t *address);
 extern void AnnibaleBTSetTransportSpeed(uint32_t baud);
@@ -148,6 +165,13 @@ bt_finish_wire_frame(void)
 			bt_say("bt: the chip refuses command %#06x: status %#x\n", p[4] | p[5] << 8, p[6]);
 		} else if (p[0] == 4 && p[1] == 0x0f && p[3] != 0 && said_refused++ < 40) {
 			bt_say("bt: the chip refuses command %#06x (status event): %#x\n", p[5] | p[6] << 8, p[3]);
+		}
+		if (p[0] == 4 && bt_is_pair_evt(p[1])) {
+			static uint32_t said_pair_evt;
+			if (said_pair_evt++ < 250) {
+				bt_say("bt: pair-rx ev=%#04x len=%u st=%#x b4=%#x b5=%#x b6=%#x\n",
+				    p[1], p[2], p[3], p[4], p[5], p[6]);
+			}
 		} else if (p[0] == 4 && p[1] == 0x3e && p[3] == 2 && said_adv++ < 8) {
 			bt_say("bt: LE advertising report to bluetoothd (%u bytes)\n", p[2]);
 		} else if (p[0] == 4 && p[1] == 0x3e && (p[3] == 1 || p[3] == 0x0a) && p[4] == 0) {
@@ -715,6 +739,14 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 	if (said++ < 120) {
 		annibale_bt_hex("iOS sends (channel)", p, n < 16 ? n : 16);
 	}
+	if (n >= 4 && p[0] == 1) {
+		uint32_t txop = p[1] | ((uint32_t)p[2] << 8);
+		static uint32_t said_pair_tx;
+		if (bt_is_pair_cmd(txop) && said_pair_tx++ < 250) {
+			bt_say("bt: pair-tx op=%#06x len=%u p0=%#x p1=%#x\n",
+			    txop, p[3], n > 4 ? p[4] : 0u, n > 5 ? p[5] : 0u);
+		}
+	}
 	bt_stat_host_tx_bytes += n;
 	if (n >= 4 && p[0] == 1 && n == 4u + p[3]) {
 		bt_stat_host_tx_frames++;
@@ -882,7 +914,7 @@ bt_answer_vendor(const uint8_t *packet, uint32_t n)
 			return false;
 		}
 	}
-	if (packet[1] == 0x48 && packet[2] == 0xfc) {
+	if (!annibale_platform_is_c2q() && packet[1] == 0x48 && packet[2] == 0xfc) {
 		if (n != 5 || (packet[4] != QCA_BAUDRATE_115200 && packet[4] != QCA_BAUDRATE_3000000)) {
 			return -EINVAL;
 		}

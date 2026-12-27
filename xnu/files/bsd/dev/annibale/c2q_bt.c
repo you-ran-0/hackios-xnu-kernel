@@ -153,15 +153,20 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 		return;
 	}
 	absolutetime_to_nanoseconds(mach_absolute_time() - hcd_t0, &hcd_ns);
-	printf("c2q_bt: HCD elapsed %llu ms at %u baud\n",
-	    (unsigned long long)(hcd_ns / 1000000ULL), c2q_bt_get_baud());
+	uint32_t post_hcd_drop = c2q_bt_drain_rx();
+	printf("c2q_bt: HCD elapsed %llu ms at %u baud (drained %u B)\n",
+	    (unsigned long long)(hcd_ns / 1000000ULL), c2q_bt_get_baud(), post_hcd_drop);
 	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+		c2q_bt_hci_diag(c2q_bt_get_baud() == 3000000u ? "post-HCD HCI_Reset@3M" : "post-HCD HCI_Reset@115k");
 		/* Some BCM4375 builds revert UART baud to 115200 after Launch_RAM; re-sync cleanly. */
 		if (c2q_bt_get_baud() != 115200u) {
 			c2q_bt_flow_control(false);
-			(void)c2q_bt_set_baud(115200u);
-			c2q_bt_flow_control(true);
 			IOSleep(5);
+			(void)c2q_bt_drain_rx();
+			bool ok115 = c2q_bt_set_baud(115200u);
+			c2q_bt_flow_control(true);
+			IOSleep(10);
+			printf("c2q_bt: fallback UART to 115200 baud: %s\n", ok115 ? "OK" : "FAIL");
 		}
 		if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
 			c2q_bt_hci_diag("post-HCD HCI_Reset");
@@ -177,9 +182,19 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 			if (c2q_bt_hci_cmd(cmd_baud, sizeof(cmd_baud), ev, sizeof(ev), &ev_len, 500u)) {
 				c2q_bt_flow_control(false);
 				IOSleep(5);
+				(void)c2q_bt_drain_rx();
 				bool ok = c2q_bt_set_baud(want_baud);
 				c2q_bt_flow_control(true);
+				IOSleep(5);
 				printf("c2q_bt: post-HCD switch to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+				if (!ok) {
+					c2q_bt_flow_control(false);
+					(void)c2q_bt_set_baud(115200u);
+					c2q_bt_flow_control(true);
+					IOSleep(5);
+				}
+			} else {
+				printf("c2q_bt: post-HCD 0xfc18 rejected; staying at 115200 baud\n");
 			}
 		}
 	}

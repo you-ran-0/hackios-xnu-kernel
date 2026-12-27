@@ -351,9 +351,20 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 		return dcs_send(words, 2, 4u + len);
 	}
 	if ((dt == 0x29u || dt == 0x39u) && len > 4u && len <= 64u) {
-		const uint32_t scratch_off = 0xf00000u;
-		if (flip.va[0] == NULL || flip.slot_bytes < scratch_off + 0x1000u) {
-			return "no DMA scratch space for wake packet";
+		static vm_offset_t c2q_wake_scratch_va;
+		static uint64_t c2q_wake_scratch_pa;
+		if (c2q_wake_scratch_va == 0u) {
+			uint64_t spa = FLIP_SPLASH_PHYS + 0x2200000UL;
+			if (flip.pa[1] == 0u || flip.pa[1] + flip.slot_bytes > spa ||
+			    spa + 0x1000UL > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
+				return "no spare splash scratch page for wake DMA";
+			}
+			vm_offset_t sva = ml_io_map_wcomb((vm_offset_t)spa, 0x1000u);
+			if (sva == 0u) {
+				return "wake DMA scratch map failed";
+			}
+			c2q_wake_scratch_va = sva;
+			c2q_wake_scratch_pa = spa;
 		}
 		if ((dcs_rd(DSI_CTRL) & DSI_CTRL_ON) != DSI_CTRL_ON) {
 			return "DSI_EN or CMD_MODE_EN clear";
@@ -370,7 +381,7 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 		}
 		uint32_t total = 4u + len;
 		uint32_t pad = (total + 3u) & ~3u;
-		uint8_t *dst = flip.va[0] + scratch_off;
+		uint8_t *dst = (uint8_t *)c2q_wake_scratch_va;
 		dst[0] = (uint8_t)(len & 0xffu);
 		dst[1] = (uint8_t)((len >> 8) & 0xffu);
 		dst[2] = dt;
@@ -400,7 +411,7 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 		}
 		dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
 		dcs_wr(DSI_DMA_CTRL, (dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED);
-		dcs_wr(DSI_DMA_CMD_OFFSET, (uint32_t)(flip.pa[0] + scratch_off));
+		dcs_wr(DSI_DMA_CMD_OFFSET, (uint32_t)c2q_wake_scratch_pa);
 		dcs_wr(DSI_DMA_CMD_LENGTH, total);
 		dcs_wr(DSI_DMA_SW_TRIGGER, 1u);
 		for (polls = 0; !(dcs_rd(DSI_INT_CTRL) & DSI_INT_DMA_DONE); polls++) {
@@ -526,10 +537,22 @@ dcs_c2q_set_sleep(bool sleep_in)
 		{ 0x29, 120, 3, p_f0_lk },
 	};
 	const char *why = NULL;
+	static uint32_t c2q_sleep_saved_ar;
+	uint32_t intf_base = (flip.ready && flip.intf >= 1u && flip.intf <= 2u) ? FLIP_INTF(flip.intf) : 0u;
 
 	if (sleep_in) {
 		if (dcs.c2qAsleep) {
 			return true;
+		}
+		if (intf_base != 0u) {
+			uint32_t ar = flip_rd(intf_base + FLIP_INTF_AUTOREFRESH);
+			if ((ar & FLIP_AUTOREFRESH_ENABLE) != 0u) {
+				c2q_sleep_saved_ar = ar;
+				flip_wr(intf_base + FLIP_INTF_AUTOREFRESH, ar & ~FLIP_AUTOREFRESH_ENABLE);
+			}
+			for (unsigned p = 0u; p < 40u && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0u; p++) {
+				IOSleep(1);
+			}
 		}
 		for (unsigned i = 0; i < sizeof(off_seq) / sizeof(off_seq[0]) && why == NULL; i++) {
 			why = dcs_send_bytes(off_seq[i].dt, off_seq[i].p, off_seq[i].len);
@@ -541,12 +564,22 @@ dcs_c2q_set_sleep(bool sleep_in)
 			dcs.c2qAsleep = true;
 			__atomic_store_n(&dcs.sent, 0u, __ATOMIC_RELAXED);
 			__atomic_store_n(&dcs.sentAt, mach_absolute_time(), __ATOMIC_RELEASE);
-			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC sleep-in (0x28/0x10) OK\n");
+			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC sleep-in OK (ack=%#x to=%#x fifo=%#x ar_saved=%#x)\n",
+			    dcs_rd(DSI_ACK_ERR_STATUS), dcs_rd(DSI_TIMEOUT_STATUS), dcs_rd(DSI_FIFO_STATUS), c2q_sleep_saved_ar);
 			return true;
+		}
+		if (intf_base != 0u && c2q_sleep_saved_ar != 0u) {
+			flip_wr(intf_base + FLIP_INTF_AUTOREFRESH, c2q_sleep_saved_ar);
+			c2q_sleep_saved_ar = 0u;
 		}
 	} else {
 		if (!dcs.c2qAsleep) {
 			return true;
+		}
+		if (intf_base != 0u) {
+			for (unsigned p = 0u; p < 40u && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0u; p++) {
+				IOSleep(1);
+			}
 		}
 		const uint8_t *blob = gC2qFhd120Active ? c2q_fhd120hs_blob : c2q_wqhd60ns_blob;
 		const struct c2q_dcs_cmd *seq = gC2qFhd120Active ? c2q_fhd120hs_on : c2q_wqhd60ns_on;
@@ -573,10 +606,15 @@ dcs_c2q_set_sleep(bool sleep_in)
 		if (why == NULL) {
 			why = dcs_send_bytes(0x29u, p_9f_lk, sizeof(p_9f_lk));
 		}
+		if (intf_base != 0u && c2q_sleep_saved_ar != 0u) {
+			flip_wr(intf_base + FLIP_INTF_AUTOREFRESH, c2q_sleep_saved_ar);
+			c2q_sleep_saved_ar = 0u;
+		}
 		if (why == NULL) {
 			dcs.c2qAsleep = false;
-			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC wake-out (%s %u cmds + 0x29) OK\n",
-			    gC2qFhd120Active ? "fhd120hs" : "wqhd60ns", cnt);
+			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC wake-out (%s %u cmds + 0x29) OK (ack=%#x to=%#x fifo=%#x)\n",
+			    gC2qFhd120Active ? "fhd120hs" : "wqhd60ns", cnt,
+			    dcs_rd(DSI_ACK_ERR_STATUS), dcs_rd(DSI_TIMEOUT_STATUS), dcs_rd(DSI_FIFO_STATUS));
 			return true;
 		}
 	}

@@ -441,12 +441,40 @@ c2q_bt_uart_hw_init(bool honor_cts)
 	return true;
 }
 
+static uint32_t
+c2q_bt_drain_rx(void)
+{
+	uint32_t dropped = g_c2q_bt.rx_len;
+
+	if (g_c2q_bt.se) {
+		for (unsigned i = 0u; i < 8192u; i++) {
+			uint32_t wc = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_RX_FIFO_ST) & 0x1ffffffu;
+			if (wc == 0u) {
+				break;
+			}
+			(void)c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_RX_FIFO);
+			dropped++;
+		}
+		uint32_t sirq = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_S_IRQ_STATUS);
+		if (sirq != 0u) {
+			c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_S_IRQ_CLEAR, sirq);
+			if ((sirq & 1u) != 0u && (c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_STATUS) & C2Q_S_ACTIVE) == 0u) {
+				c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_S_CMD0, (C2Q_UART_START_READ << C2Q_OPCODE_SHIFT) | C2Q_UART_RFR_OPEN);
+			}
+		}
+	}
+	g_c2q_bt.rx_head = 0u;
+	g_c2q_bt.rx_len = 0u;
+	return dropped;
+}
+
 /* Send one HCI command (without H4 type byte) and wait for its Command Complete event (0x04 0x0e). */
 static bool
 c2q_bt_hci_cmd(const uint8_t *cmd, uint32_t cmd_len, uint8_t *ev_out, uint32_t ev_cap, uint32_t *ev_len_out, uint32_t timeout_ms)
 {
 	uint8_t pkt[260];
 	uint16_t want_op;
+	unsigned disc_logged = 0u;
 
 	if (cmd_len < 3u || cmd_len > 258u || cmd_len != 3u + cmd[2]) {
 		return false;
@@ -454,8 +482,7 @@ c2q_bt_hci_cmd(const uint8_t *cmd, uint32_t cmd_len, uint8_t *ev_out, uint32_t e
 	want_op = (uint16_t)(cmd[0] | ((uint16_t)cmd[1] << 8));
 	pkt[0] = 0x01u;
 	memcpy(pkt + 1, cmd, cmd_len);
-	g_c2q_bt.rx_head = 0u;
-	g_c2q_bt.rx_len = 0u;
+	(void)c2q_bt_drain_rx();
 	g_c2q_bt.last_tx_ok = c2q_bt_write(pkt, cmd_len + 1u);
 	if (!g_c2q_bt.last_tx_ok) {
 		return false;
@@ -463,28 +490,71 @@ c2q_bt_hci_cmd(const uint8_t *cmd, uint32_t cmd_len, uint8_t *ev_out, uint32_t e
 	uint32_t polls = timeout_ms + 40u;
 	for (uint32_t p = 0u; p < polls; p++) {
 		(void)c2q_bt_poll();
-		uint32_t have = 0u;
-		const uint8_t *rx = c2q_bt_rx(&have);
-		for (uint32_t i = 0u; i + 3u <= have; i++) {
-			if (rx[i] != 0x04u || rx[i + 1u] != 0x0eu) {
+		for (;;) {
+			uint32_t have = 0u;
+			const uint8_t *rx = c2q_bt_rx(&have);
+			if (have == 0u) {
+				break;
+			}
+			uint8_t h4 = rx[0];
+			if (h4 != 0x04u && h4 != 0x02u && h4 != 0x03u) {
+				c2q_bt_take(1u);
 				continue;
 			}
-			uint32_t plen = rx[i + 2u];
+			if (h4 == 0x02u) {
+				if (have < 5u) {
+					break;
+				}
+				uint32_t whole = 5u + (uint32_t)(rx[3] | ((uint32_t)rx[4] << 8));
+				if (whole > C2Q_BT_RX_BUF_CAP) {
+					c2q_bt_take(1u);
+					continue;
+				}
+				if (have < whole) {
+					break;
+				}
+				c2q_bt_take(whole);
+				continue;
+			}
+			if (h4 == 0x03u) {
+				if (have < 4u) {
+					break;
+				}
+				uint32_t whole = 4u + rx[3];
+				if (have < whole) {
+					break;
+				}
+				c2q_bt_take(whole);
+				continue;
+			}
+			if (have < 3u) {
+				break;
+			}
+			uint32_t plen = rx[2];
 			uint32_t total = 3u + plen;
-			if (i + total <= have) {
-				uint16_t got_op = (plen >= 3u) ? (uint16_t)(rx[i + 4u] | ((uint16_t)rx[i + 5u] << 8)) : 0u;
+			if (have < total) {
+				break;
+			}
+			if (rx[1] == 0x0eu && plen >= 3u) {
+				uint16_t got_op = (uint16_t)(rx[4] | ((uint16_t)rx[5] << 8));
 				if (got_op == want_op) {
 					uint32_t cp = total < ev_cap ? total : ev_cap;
 					if (ev_out != NULL) {
-						memcpy(ev_out, rx + i, cp);
+						memcpy(ev_out, rx, cp);
 					}
 					if (ev_len_out != NULL) {
 						*ev_len_out = cp;
 					}
-					c2q_bt_take(i + total);
-					return plen >= 4u && rx[i + 6u] == 0x00u;
+					c2q_bt_take(total);
+					return plen >= 4u && rx[6] == 0x00u;
 				}
 			}
+			if (disc_logged < 4u) {
+				printf("c2q_bt: drop ev=%#x len=%u p0=%#x while waiting op=%#x\n",
+				    rx[1], plen, plen > 0u ? rx[3] : 0u, want_op);
+				disc_logged++;
+			}
+			c2q_bt_take(total);
 		}
 		if (p < 40u) {
 			delay_for_interval(50, NSEC_PER_USEC);

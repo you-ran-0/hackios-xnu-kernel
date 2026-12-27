@@ -445,6 +445,16 @@ c2q_w_pcie_bringup(void)
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_LTAR, (uint32_t)C2Q_EP_BDF << 16);
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_UTAR, 0u);
 	c2q_w_wr(g_c2q_wifi.iatu + C2Q_IATU_CTRL2, 1u << 31);
+	/* Outbound iATU region 1 (MEM, cpu == pci) covering both BAR0 (0x60300000) and BAR2 (0x60400000). */
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2, 0u);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL1, 0x0u);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LBAR, (uint32_t)C2Q_PCIE0_BAR_PHYS);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_UBAR, 0u);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LAR, (uint32_t)(C2Q_PCIE0_BAR_PHYS + C2Q_PCIE0_BAR_WINDOW - 1u));
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_LTAR, (uint32_t)C2Q_PCIE0_BAR_PHYS);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_UTAR, 0u);
+	c2q_w_wr(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2, 1u << 31);
+	(void)c2q_w_rd(g_c2q_wifi.iatu + 0x200u + C2Q_IATU_CTRL2);
 	c2q_w_set(g_c2q_wifi.dbi + C2Q_DBI_ASPM_CTRL, 0u, 1u << 15);
 	c2q_w_wr(g_c2q_wifi.dbi + C2Q_DBI_AUX_CLK_FREQ, 0x14u);
 
