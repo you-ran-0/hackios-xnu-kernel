@@ -45,10 +45,26 @@
  */
 #define kBLValueMin             5u
 #define kBLValueMax             0x1a5eu
+#define kBLC2qValueMin          1u
+#define kBLC2qValueMax          510u
 #define kBLMilliNitsMin         5000u
 #define kBLMilliNitsMax         400000u
 #define kBLLevelFull            1024u
 #define kBLLogMS                100u
+
+extern "C" bool annibale_platform_is_c2q(void);
+
+static inline uint32_t
+bl_value_min(void)
+{
+	return annibale_platform_is_c2q() ? kBLC2qValueMin : kBLValueMin;
+}
+
+static inline uint32_t
+bl_value_max(void)
+{
+	return annibale_platform_is_c2q() ? kBLC2qValueMax : kBLValueMax;
+}
 
 /*
  * How long an integer-nits request waits for its 16.16 companion before it applies on its own.
@@ -226,7 +242,7 @@ AppleARMBacklight::publish(uint64_t value, uint64_t millinits)
 	OSDictionary * parameters = OSDictionary::withCapacity(3);
 	uint64_t pos = millinits_to_slider16((uint32_t) millinits);
 	OSDictionary * brightness = range(0, 65536u, pos);
-	OSDictionary * raw = range(kBLValueMin, kBLValueMax, value);
+	OSDictionary * raw = range(bl_value_min(), bl_value_max(), value);
 	OSDictionary * nits = range(kBLMilliNitsMin, kBLMilliNitsMax, millinits);
 
 	if (parameters != NULL && brightness != NULL && raw != NULL && nits != NULL) {
@@ -585,7 +601,7 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			millinits = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
 		}
 		millinits = millinits < kBLMilliNitsMin ? kBLMilliNitsMin : millinits > kBLMilliNitsMax ? kBLMilliNitsMax : millinits;
-		v = kBLValueMin + (millinits - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) / (kBLMilliNitsMax - kBLMilliNitsMin);
+		v = bl_value_min() + (millinits - kBLMilliNitsMin) * (bl_value_max() - bl_value_min()) / (kBLMilliNitsMax - kBLMilliNitsMin);
 	} else if (value != NULL) {
 		v = value->unsigned64BitValue();
 		tkey = value_key;
@@ -624,8 +640,8 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			}
 			return;
 		}
-		v = v < kBLValueMin ? kBLValueMin : v > kBLValueMax ? kBLValueMax : v;
-		millinits = kBLMilliNitsMin + (v - kBLValueMin) * (kBLMilliNitsMax - kBLMilliNitsMin) / (kBLValueMax - kBLValueMin);
+		v = v < bl_value_min() ? bl_value_min() : v > bl_value_max() ? bl_value_max() : v;
+		millinits = kBLMilliNitsMin + (v - bl_value_min()) * (kBLMilliNitsMax - kBLMilliNitsMin) / (bl_value_max() - bl_value_min());
 	} else {
 		snprintf(bl.line + used, sizeof(bl.line) - used, "; nothing taken");
 		bl_log();
@@ -722,7 +738,7 @@ AppleARMBacklight::setProperties(OSObject * properties)
 			uint64_t n16 = (uint64_t) s16;
 			uint64_t mn = (n16 < fixed_nits(kBLMilliNitsMax) ? n16 : fixed_nits(kBLMilliNitsMax)) * 1000 >> 16;
 			mn = mn < kBLMilliNitsMin ? kBLMilliNitsMin : mn > kBLMilliNitsMax ? kBLMilliNitsMax : mn;
-			uint64_t seed_v = kBLValueMin + (mn - kBLMilliNitsMin) * (kBLValueMax - kBLValueMin) /
+			uint64_t seed_v = bl_value_min() + (mn - kBLMilliNitsMin) * (bl_value_max() - bl_value_min()) /
 			    (kBLMilliNitsMax - kBLMilliNitsMin);
 			annibale_backlight_save((uint32_t) seed_v, (uint32_t) mn);
 			bl.nvram_seeded = true;
@@ -863,7 +879,7 @@ void
 MiniAppleARMBacklightStart(IOService * provider)
 {
 	AppleARMBacklight * backlight = OSTypeAlloc(AppleARMBacklight);
-	uint32_t saved_v = kBLValueMax, saved_mn = kBLMilliNitsMax;
+	uint32_t saved_v = bl_value_max(), saved_mn = kBLMilliNitsMax;
 	uint32_t boot_level, boot_mixed;
 
 	bl.lock = IOLockAlloc();
@@ -875,10 +891,10 @@ MiniAppleARMBacklightStart(IOService * provider)
 		return;
 	}
 	bool restored = annibale_backlight_load(&saved_v, &saved_mn) &&
-	    saved_v >= kBLValueMin && saved_v <= kBLValueMax &&
+	    saved_v >= bl_value_min() && saved_v <= bl_value_max() &&
 	    saved_mn >= kBLMilliNitsMin && saved_mn <= kBLMilliNitsMax;
 	if (!restored) {
-		saved_v = kBLValueMax;
+		saved_v = bl_value_max();
 		saved_mn = kBLMilliNitsMax;
 	}
 	bl.last_v = saved_v;
@@ -912,7 +928,7 @@ MiniAppleARMBacklightStart(IOService * provider)
 	bl.user_until = 0;
 	backlight->registerService();
 	IOLog("MiniAppleARMBacklight: brightness %u to %u, %u to %u nits, start %llu (%llu.%03llu nits); calibration %u/%u/%u nits, "
-	    "marketing table of %lu\n", kBLValueMin, kBLValueMax, kBLMilliNitsMin / 1000, kBLMilliNitsMax / 1000,
+	    "marketing table of %lu\n", bl_value_min(), bl_value_max(), kBLMilliNitsMin / 1000, kBLMilliNitsMax / 1000,
 	    bl.last_v, bl.last_millinits / 1000, bl.last_millinits % 1000,
 	    kBLMilliNitsMin / 1000, kBLMilliNitsMid / 1000, kBLMilliNitsMax / 1000,
 	    sizeof(kBLMarketingMilliNits) / sizeof(kBLMarketingMilliNits[0]));

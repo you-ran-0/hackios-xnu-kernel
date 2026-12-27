@@ -67,6 +67,9 @@ void c2q_cpufreq_init(void);             /* boot-arg cpufreq=1|2|3 on c2q: SM825
 void c2q_cpufreq_touch(void);
 void c2q_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2]);
 void c2q_adreno6_init(void);             /* boot-arg adreno6=1 on c2q: Adreno 650 read-only survey */
+void c2q_audio_init(void);               /* boot-arg c2q_audio=1 on c2q: CS35L41 + ADSP bring-up probe */
+void c2q_bt_init(void);                  /* boot-arg c2q_bt=1 on c2q: BCM4375 SE6 UART + GPIOs bring-up probe */
+void c2q_wifi_init(void);                /* boot-arg c2q_wifi=1 on c2q: BCM4375 PCIe0 RC0 + GPIOs bring-up probe */
 void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */

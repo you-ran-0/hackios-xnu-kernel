@@ -396,8 +396,9 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 			if ((hi == 720u || hi == 721u || hi == 1440u || hi == 1441u) && lo < 0x400u) {
 				uint16_t nhi = hi == 720u ? 540u : hi == 721u ? 541u : hi == 1440u ? 1080u : 1081u;
 				nv = ((uint32_t)nhi << 16) | lo;
-			} else if (hi == 3088u && (lo == 720u || lo == 1440u)) {
-				uint16_t nlo = lo == 720u ? 540u : 1080u;
+			} else if (hi == 3088u && (lo == 720u || lo == 1440u || lo == 480u)) {
+				/* Live e0dd94a-1024 read: DSI0[05c] = 0x0c1001e0 (3088 x 1440/3) -> 0x090c0168 (2316 x 1080/3). */
+				uint16_t nlo = lo == 720u ? 540u : lo == 1440u ? 1080u : 360u;
 				nv = (2316u << 16) | nlo;
 			}
 			if (nv != v) {
@@ -416,6 +417,12 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 				c2q_dsi_wr(dsi, off, nv);
 				IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0[%03x] %08x -> %08x\n", off, v, nv);
 			}
+		}
+		/* Live e0dd94a-1024 read: intf1[0x294] = 0x00000c10 (3088) -> 0x0000090c (2316). */
+		uint32_t tear_h = flip_rd(i1 + 0x294u);
+		if (tear_h == 3088u) {
+			flip_wr(i1 + 0x294u, C2Q_FHD_H);
+			IOLog("MiniIOMobileFramebuffer: c2q_fhd120: intf%u[294] %08x -> %08x\n", flip.intf, tear_h, C2Q_FHD_H);
 		}
 	}
 
@@ -493,6 +500,9 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	    c2q_dsi_rd(dsi, C2Q_DSI_ACK_ERR_STATUS), c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS),
 	    c2q_dsi_rd(dsi, C2Q_DSI_TIMEOUT_STATUS));
 	gC2qFhd120Active = true;
+	if (gDpuScale != 0) {
+		dpu_scale_init();
+	}
 	return true;
 }
 

@@ -465,6 +465,9 @@ annibale_input_init(void)
 		c2q_buttons_init();
 		c2q_battery_init();
 		c2q_adreno6_init();
+		c2q_audio_init();
+		c2q_bt_init();
+		c2q_wifi_init();
 	}
 	if (!annibale_platform_is_c2q()) {
 		annibale_virtio_input_init();

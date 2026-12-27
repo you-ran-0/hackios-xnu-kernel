@@ -845,5 +845,9 @@ c2q_gpu_stop(void)
 		gic_v3_spi_mask(C2Q_KGSL_INTID);
 		thread_wakeup((event_t)&g_gpu_irqs);
 	}
+	if (g_c2q && g_c2q->gmu) {
+		g_wr(g_c2q->gmu, G_HFI_CTRL_INIT, 0u);
+		g_wr(g_c2q->gmu, G_CM3_SYSRESET, 1u);
+	}
 	__atomic_store_n(&g_gpu_on, false, __ATOMIC_RELEASE);
 }

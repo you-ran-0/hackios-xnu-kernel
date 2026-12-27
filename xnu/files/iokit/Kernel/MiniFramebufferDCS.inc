@@ -96,6 +96,8 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 
 #define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
 #define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
+#define DCS_C2Q_PANEL_MIN       1u              /* S6E3HAC dtbo.img entry[7] qcom,mdss-dsi-bl-min-level */
+#define DCS_C2Q_PANEL_MAX       510u            /* S6E3HAC dtbo.img entry[7] qcom,mdss-dsi-bl-max-level (0x1fe) */
 #define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
 #define DCS_TEST_OTHER          0x200u
 #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
@@ -116,6 +118,7 @@ static struct {
 	uint64_t        period;
 	int             state;
 	bool            canRead;
+	bool            c2qAsleep;
 	uint32_t        sent;           /* the last value written, 0 none */
 	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
 	uint64_t        sentAt;         /* (atomic) */
@@ -181,7 +184,7 @@ dcs_problem(const struct dcs_regs * b, const struct dcs_regs * a)
 static uint32_t
 dcs_frames(void)
 {
-	return flip_rd(FLIP_INTF(1) + DSI_INTF_FRAME_COUNT);
+	return flip_rd(FLIP_INTF(flip.intf ? flip.intf : 1u) + DSI_INTF_FRAME_COUNT);
 }
 
 /*
@@ -307,16 +310,125 @@ dcs_read(uint8_t cmd)
 	return value;
 }
 
+/* Send one short (dt=0x05) or long (dt=0x29/0x39) packet <= 4 payload bytes through TPG FIFO. */
+static const char *
+dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
+{
+	uint32_t words[2] = { 0u, 0u };
+
+	if (dt == 0x05u && len == 1u) {
+		words[0] = 0x80050000u | pay[0];
+		return dcs_send(words, 1, 4);
+	}
+	if ((dt == 0x29u || dt == 0x39u) && len >= 1u && len <= 4u) {
+		words[0] = 0xc0000000u | ((uint32_t)dt << 16) | len;
+		words[1] = 0xff000000u;
+		for (uint32_t i = 0; i < len && i < 3u; i++) {
+			words[1] |= (uint32_t)pay[i] << (i * 8u);
+		}
+		if (len == 4u) {
+			words[1] = (words[1] & 0x00ffffffu) | ((uint32_t)pay[3] << 24);
+		}
+		return dcs_send(words, 2, 4u + len);
+	}
+	return "packet unsupported by TPG helper";
+}
+
+/* Note20U S6E3HAC real OLED off/sleep-in (0x28 + 0x10) and wake/display-on (0x11 + 0x29) from dtbo.img entry[7]. */
+static bool
+dcs_c2q_set_sleep(bool sleep_in)
+{
+	static const uint8_t p_9f_un[] = { 0x9f, 0xa5, 0xa5 };
+	static const uint8_t p_9f_lk[] = { 0x9f, 0x5a, 0x5a };
+	static const uint8_t p_f0_un[] = { 0xf0, 0x5a, 0x5a };
+	static const uint8_t p_f0_lk[] = { 0xf0, 0xa5, 0xa5 };
+	static const uint8_t p_b0_6a[] = { 0xb0, 0x6a, 0xb1 };
+	static const uint8_t p_b1_00[] = { 0xb1, 0x00 };
+	static const uint8_t p_b0_30[] = { 0xb0, 0x30, 0xf4 };
+	static const uint8_t p_f4_a8[] = { 0xf4, 0xa8 };
+	static const uint8_t p_b0_0a[] = { 0xb0, 0x0a, 0xcb };
+	static const uint8_t p_cb_65[] = { 0xcb, 0x65 };
+	static const uint8_t p_cb_25[] = { 0xcb, 0x25 };
+	static const uint8_t p_f7_0f[] = { 0xf7, 0x0f };
+	static const uint8_t p_2c_00[] = { 0x2c, 0x00, 0x00, 0x00 };
+	static const uint8_t p_28[] = { 0x28 };
+	static const uint8_t p_10[] = { 0x10 };
+	static const uint8_t p_11[] = { 0x11 };
+	static const uint8_t p_29[] = { 0x29 };
+	static const struct { uint8_t dt; uint8_t wait_ms; uint8_t len; const uint8_t *p; } off_seq[] = {
+		{ 0x29, 0, 3, p_9f_un }, { 0x29, 0, 3, p_f0_un }, { 0x29, 0, 3, p_b0_6a },
+		{ 0x29, 0, 2, p_b1_00 }, { 0x29, 0, 3, p_b0_30 }, { 0x29, 0, 2, p_f4_a8 },
+		{ 0x29, 0, 3, p_f0_lk }, { 0x05, 20, 1, p_28 }, { 0x29, 0, 3, p_9f_un },
+		{ 0x05, 0, 1, p_10 }, { 0x29, 10, 3, p_9f_lk }, { 0x29, 0, 3, p_f0_un },
+		{ 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_65 }, { 0x29, 0, 2, p_f7_0f },
+		{ 0x29, 120, 3, p_f0_lk },
+	};
+	static const struct { uint8_t dt; uint8_t wait_ms; uint8_t len; const uint8_t *p; } wake_seq[] = {
+		{ 0x29, 0, 3, p_9f_un }, { 0x29, 0, 4, p_2c_00 }, { 0x05, 120, 1, p_11 },
+		{ 0x29, 0, 3, p_f0_un }, { 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_25 },
+		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_f0_lk }, { 0x05, 0, 1, p_29 },
+		{ 0x29, 0, 3, p_9f_lk },
+	};
+	const char *why = NULL;
+
+	if (sleep_in) {
+		if (dcs.c2qAsleep) {
+			return true;
+		}
+		for (unsigned i = 0; i < sizeof(off_seq) / sizeof(off_seq[0]) && why == NULL; i++) {
+			why = dcs_send_bytes(off_seq[i].dt, off_seq[i].p, off_seq[i].len);
+			if (why == NULL && off_seq[i].wait_ms != 0) {
+				IOSleep(off_seq[i].wait_ms);
+			}
+		}
+		if (why == NULL) {
+			dcs.c2qAsleep = true;
+			__atomic_store_n(&dcs.sent, 0u, __ATOMIC_RELAXED);
+			__atomic_store_n(&dcs.sentAt, mach_absolute_time(), __ATOMIC_RELEASE);
+			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC sleep-in (0x28/0x10) OK\n");
+			return true;
+		}
+	} else {
+		if (!dcs.c2qAsleep) {
+			return true;
+		}
+		for (unsigned i = 0; i < sizeof(wake_seq) / sizeof(wake_seq[0]) && why == NULL; i++) {
+			why = dcs_send_bytes(wake_seq[i].dt, wake_seq[i].p, wake_seq[i].len);
+			if (why == NULL && wake_seq[i].wait_ms != 0) {
+				IOSleep(wake_seq[i].wait_ms);
+			}
+		}
+		if (why == NULL) {
+			dcs.c2qAsleep = false;
+			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC wake-out (0x11/0x29) OK\n");
+			return true;
+		}
+	}
+	dcs_fail(why);
+	return false;
+}
+
 /* 51 hi lo (qcom,mdss-dsi-bl-inverted-dbv: high byte first), VALUE clamped to the panel's range. */
 static bool
 dcs_write(uint32_t value, bool log)
 {
+	bool is_c2q = annibale_platform_is_c2q();
+	uint32_t pmin = is_c2q ? DCS_C2Q_PANEL_MIN : DCS_PANEL_MIN;
+	uint32_t pmax = is_c2q ? DCS_C2Q_PANEL_MAX : DCS_PANEL_MAX;
 	uint32_t words[2];
 	struct dcs_regs b, a;
 	uint64_t began, us;
 	const char * why;
 
-	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > DCS_PANEL_MAX ? DCS_PANEL_MAX : value;
+	if (is_c2q) {
+		if (value == 0u) {
+			return dcs_c2q_set_sleep(true);
+		}
+		if (dcs.c2qAsleep && !dcs_c2q_set_sleep(false)) {
+			return false;
+		}
+	}
+	value = value < pmin ? pmin : value > pmax ? pmax : value;
 	words[0] = 0xc0390003u;                         /* last, long packet; 0x39; 3 bytes */
 	words[1] = 0xff000000u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8 | 0x51u;
 	dcs_snap(&b);
@@ -391,8 +503,9 @@ dcs_look(void)
 	IOLog("MiniIOMobileFramebuffer: dcs: int %08x timeout %08x ack %08x rdbk ctrl %08x data0 %08x datatype0 %08x; intf1 "
 	    "frames +%u in 100 ms\n", dcs_rd(DSI_INT_CTRL), dcs_rd(DSI_TIMEOUT_STATUS), dcs_rd(DSI_ACK_ERR_STATUS),
 	    dcs_rd(DSI_RDBK_DATA_CTRL), dcs_rd(DSI_RDBK_DATA0), dcs_rd(DSI_RDBK_DATATYPE0), frames);
-	if (version >> 16 != 0x2009) {
-		return "DSI0 is not version 2.9";
+	uint32_t want_ver = annibale_platform_is_c2q() ? 0x2004u : 0x2009u;
+	if (version >> 16 != want_ver) {
+		return annibale_platform_is_c2q() ? "DSI0 is not version 2.4" : "DSI0 is not version 2.9";
 	}
 	if ((ctrl & DSI_CTRL_ON) != DSI_CTRL_ON) {
 		return "DSI0 is not on in command mode";
@@ -446,9 +559,11 @@ dcs_test(void)
 	}
 	dcs.state = gDcs >= 4 ? DCS_READY : DCS_OFF;
 	if (gDcs >= 4) {
-		uint32_t saved_v = DCS_PANEL_MAX;
-		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
-			saved_v = DCS_PANEL_MAX;
+		uint32_t pmin = annibale_platform_is_c2q() ? DCS_C2Q_PANEL_MIN : DCS_PANEL_MIN;
+		uint32_t pmax = annibale_platform_is_c2q() ? DCS_C2Q_PANEL_MAX : DCS_PANEL_MAX;
+		uint32_t saved_v = pmax;
+		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < pmin || saved_v > pmax) {
+			saved_v = annibale_platform_is_c2q() && boot >= pmin && boot <= pmax ? boot : pmax;
 		}
 		dcs_write(saved_v, true);
 	}
@@ -468,7 +583,7 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
-	if (dcs.state == DCS_READY && want != 0 && want != dcs.sent) {
+	if (dcs.state == DCS_READY && want != dcs.sent && (want != 0 || annibale_platform_is_c2q())) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (flip_resume_probe_locked("dcs-write", false)) {
@@ -532,7 +647,7 @@ extern "C" bool annibale_platform_is_annibale(void);
 static void
 dcs_start(void)
 {
-	if (gDcs == 0 || !annibale_platform_is_annibale()) {
+	if (gDcs == 0 || (!annibale_platform_is_annibale() && !annibale_platform_is_c2q())) {
 		return;
 	}
 	dcs.dsi = ml_io_map(DCS_DSI0_PHYS, DCS_DSI_SIZE);
