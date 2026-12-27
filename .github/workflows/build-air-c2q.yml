@@ -1,0 +1,163 @@
+name: build-air-c2q
+
+# On-demand cloud macOS build for upgraded arm64e libannibaleair.dylib
+# (Mesa 26.2.5 + iola1999 AIR + b1ackm4x uniform_extents + scissored dontCare guard)
+# and AnnibaleMetal.bundle / libannibalemetal.dylib (QOS_CLASS_USER_INTERACTIVE completion).
+
+on:
+  push:
+    branches:
+      - c2q-port
+    paths:
+      - "tools/c2q-patch-air.py"
+      - "tools/userland-driver/**"
+      - ".github/workflows/build-air-c2q.yml"
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS runner"
+        type: choice
+        options: ["macos-26-intel", "macos-15-intel", "macos-26", "macos-15"]
+        default: "macos-26-intel"
+
+permissions:
+  contents: read
+
+jobs:
+  build-air-metal:
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout c2q kernel repo (userland-driver + patcher)
+        uses: actions/checkout@v4
+        with:
+          path: k90
+
+      - name: Clone iola1999/hackios-xnu-userland (tools/mesa)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/iola1999/hackios-xnu-userland.git userland-up
+
+      - name: Install build prerequisites
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          set -euo pipefail
+          brew install bison flex ninja || true
+          python3 -m venv "$RUNNER_TEMP/mesa-venv"
+          "$RUNNER_TEMP/mesa-venv/bin/pip" install -q mako pyyaml packaging "meson==1.12.1"
+          BISON_DIR="$(brew --prefix bison)/bin"
+          echo "BISON_BIN=$BISON_DIR/bison" >> "$GITHUB_ENV"
+          echo "PATH=$RUNNER_TEMP/mesa-venv/bin:$BISON_DIR:$PATH" >> "$GITHUB_ENV"
+          "$BISON_DIR/bison" --version | head -n 1
+          ninja --version
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+      - name: Download, patch Mesa 26.2.5 and apply c2q AIR optimizations
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/mesa-work"
+          cd "$RUNNER_TEMP/mesa-work"
+          VER=26.2.5
+          SHA=794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5
+          curl -sL --fail -o "mesa-$VER.tar.xz" "https://archive.mesa3d.org/mesa-$VER.tar.xz"
+          echo "$SHA  mesa-$VER.tar.xz" | shasum -a 256 -c -
+          tar xJf "mesa-$VER.tar.xz"
+          UP="$GITHUB_WORKSPACE/userland-up/tools/mesa"
+          for p in "$UP"/*.patch "$UP"/rebase-26/*.patch; do
+            patch -s --fuzz=0 --batch --no-backup-if-mismatch -d "mesa-$VER" -p1 < "$p"
+          done
+          REJS="$(find "mesa-$VER" -name '*.rej' | sort)"
+          test -z "$REJS"
+          cp -r "$UP/annibale-drm" "mesa-$VER/src/annibale-drm"
+          cp -r "$UP/air" "mesa-$VER/src/compiler/air"
+          python3 "$GITHUB_WORKSPACE/k90/tools/c2q-patch-air.py" "mesa-$VER/src/compiler/air"
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          air = Path("mesa-26.2.5/src/compiler/air")
+          h = hashlib.sha256()
+          h.update(b"mesa:26.2.5\n")
+          for p in sorted(air.iterdir()):
+              if p.is_file() and p.suffix in (".c", ".h", ".inc"):
+                  b = p.read_bytes()
+                  h.update(f"{p.name}:{len(b)}\n".encode())
+                  h.update(b)
+          cid = "air-c2q-" + h.hexdigest()[:28]
+          (air / "air_nircache_key.h").write_text(f'#define RWA_NIR_COMPILER_ID "{cid}"\n')
+          print("GENERATED", cid)
+          PY
+
+      - name: Configure and build arm64e libannibaleair.dylib
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/mesa-work"
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CLANG="$(xcrun --find clang)"
+          CLANGXX="$(xcrun --find clang++)"
+          AR="$(xcrun --find ar)"
+          RANLIB="$(xcrun --find ranlib)"
+          STRIP="$(xcrun --find strip)"
+          python3 - "$SDK" "$CLANG" "$CLANGXX" "$AR" "$RANLIB" "$STRIP" "$BISON_BIN" <<'PY'
+          import sys
+          sdk, clang, clangxx, ar, ranlib, strip, bison = sys.argv[1:]
+          target = ["-arch", "arm64e", "-isysroot", sdk, "-miphoneos-version-min=26.0"]
+          text = (
+              "[binaries]\n"
+              f"bison = '{bison}'\n"
+              f"c = {[clang, *target]!r}\n"
+              f"cpp = {[clangxx, *target, '-fuse-cxa-atexit']!r}\n"
+              f"objc = {[clang, *target]!r}\n"
+              f"ar = '{ar}'\nranlib = '{ranlib}'\nstrip = '{strip}'\n"
+              "pkg-config = '/usr/bin/false'\n\n"
+              "[host_machine]\nsystem = 'darwin'\nsubsystem = 'ios'\n"
+              "cpu_family = 'aarch64'\ncpu = 'arm64e'\nendian = 'little'\n\n"
+              "[properties]\nneeds_exe_wrapper = true\n"
+          )
+          open("cross.ini", "w").write(text)
+          PY
+          meson setup build mesa-26.2.5 --cross-file cross.ini \
+            --wrap-mode=nofallback --prefix=/annibale --libdir=lib --buildtype=release \
+            -Db_ndebug=true -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
+            -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
+            -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+            -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled \
+            -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+            -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
+          ninja -C build src/gallium/drivers/freedreno/libannibaleair.dylib
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          strip -x -o "$GITHUB_WORKSPACE/out/libannibaleair.dylib" build/src/gallium/drivers/freedreno/libannibaleair.dylib
+          install_name_tool -id /annibale/lib/libannibaleair.dylib "$GITHUB_WORKSPACE/out/libannibaleair.dylib"
+          codesign --force --sign - "$GITHUB_WORKSPACE/out/libannibaleair.dylib"
+          nm -gU "$GITHUB_WORKSPACE/out/libannibaleair.dylib" | awk '{ print $NF }' | LC_ALL=C sort > "$GITHUB_WORKSPACE/out/exports-rwa.txt"
+          for sym in _rwa_render_draw _rwa_fence_take _rwa_texture_combine_rgb2p _rwa_compute_create_deferred; do
+            grep -qx "$sym" "$GITHUB_WORKSPACE/out/exports-rwa.txt" || { echo "MISSING $sym"; exit 1; }
+          done
+          ls -lh "$GITHUB_WORKSPACE/out/libannibaleair.dylib"
+          grep -c '^_rwa_' "$GITHUB_WORKSPACE/out/exports-rwa.txt"
+
+      - name: Build arm64e AnnibaleMetal.bundle and libannibalemetal.dylib
+        run: |
+          set -euo pipefail
+          DRV="$GITHUB_WORKSPACE/k90/tools/userland-driver"
+          OUT="$GITHUB_WORKSPACE/out"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fno-objc-arc \
+            -I"$DRV" -bundle \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            -o "$OUT/AnnibaleMetal" "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m"
+          codesign --force --sign - "$OUT/AnnibaleMetal"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fno-objc-arc \
+            -I"$DRV" -dynamiclib -install_name /annibale/lib/libannibalemetal.dylib \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            -o "$OUT/libannibalemetal.dylib" "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m"
+          codesign --force --sign - "$OUT/libannibalemetal.dylib"
+          shasum -a 256 "$OUT/libannibaleair.dylib" "$OUT/AnnibaleMetal" "$OUT/libannibalemetal.dylib" | tee "$OUT/SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c2q-air-metal
+          retention-days: 30
+          path: out/
