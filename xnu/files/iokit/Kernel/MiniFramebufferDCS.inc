@@ -329,14 +329,14 @@ dcs_read(uint8_t cmd)
 	return value;
 }
 
-/* Send one short (dt=0x05) or long (dt=0x29/0x39) packet <= 4 payload bytes through TPG FIFO. */
+/* Send one short (dt=0x05/0x07) or long (dt=0x29/0x39) packet; packets >4 B use slot-A DMA. */
 static const char *
 dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 {
 	uint32_t words[2] = { 0u, 0u };
 
-	if (dt == 0x05u && len == 1u) {
-		words[0] = 0x80050000u | pay[0];
+	if ((dt == 0x05u || dt == 0x07u) && len == 1u) {
+		words[0] = 0x80000000u | ((uint32_t)dt << 16) | pay[0];
 		return dcs_send(words, 1, 4);
 	}
 	if ((dt == 0x29u || dt == 0x39u) && len >= 1u && len <= 4u) {
@@ -350,10 +350,156 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 		}
 		return dcs_send(words, 2, 4u + len);
 	}
+	if ((dt == 0x29u || dt == 0x39u) && len > 4u && len <= 64u) {
+		const uint32_t scratch_off = 0xf00000u;
+		if (flip.va[0] == NULL || flip.slot_bytes < scratch_off + 0x1000u) {
+			return "no DMA scratch space for wake packet";
+		}
+		if ((dcs_rd(DSI_CTRL) & DSI_CTRL_ON) != DSI_CTRL_ON) {
+			return "DSI_EN or CMD_MODE_EN clear";
+		}
+		if (dcs_rd(DSI_TPG_CTRL) != 0) {
+			return "the test pattern generator in use";
+		}
+		unsigned polls;
+		for (polls = 0; dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY; polls++) {
+			if (polls == DCS_IDLE_POLLS) {
+				return "command DMA busy before wake packet";
+			}
+			IODelay(100);
+		}
+		uint32_t total = 4u + len;
+		uint32_t pad = (total + 3u) & ~3u;
+		uint8_t *dst = flip.va[0] + scratch_off;
+		dst[0] = (uint8_t)(len & 0xffu);
+		dst[1] = (uint8_t)((len >> 8) & 0xffu);
+		dst[2] = dt;
+		dst[3] = 0xc0u;
+		for (uint32_t i = 0; i < len; i++) {
+			dst[4u + i] = pay[i];
+		}
+		for (uint32_t i = total; i < pad; i++) {
+			dst[i] = 0u;
+		}
+		__builtin_arm_dsb(0xf);
+		for (uint32_t off = 0; off < pad; off += 64u) {
+			__asm__ volatile ("dc cvac, %0" :: "r" (dst + off) : "memory");
+		}
+		__builtin_arm_dsb(0xf);
+		uint32_t dma = dcs_rd(DSI_DMA_CTRL);
+		uint32_t saved_off = dcs_rd(DSI_DMA_CMD_OFFSET);
+		uint32_t saved_len = dcs_rd(DSI_DMA_CMD_LENGTH);
+		uint32_t saved_trig = dcs_rd(DSI_TRIG_CTRL);
+		uint32_t enables = dcs_rd(DSI_INT_CTRL) & DSI_INT_ENABLES;
+		bool c2q_blk = (saved_trig & DSI_TRIG_BLOCK_IN_FRAME) == 0u;
+		for (polls = 0; polls < 40u && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0u; polls++) {
+			IODelay(100);
+		}
+		if (c2q_blk) {
+			dcs_wr(DSI_TRIG_CTRL, saved_trig | DSI_TRIG_BLOCK_IN_FRAME);
+		}
+		dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
+		dcs_wr(DSI_DMA_CTRL, (dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED);
+		dcs_wr(DSI_DMA_CMD_OFFSET, (uint32_t)(flip.pa[0] + scratch_off));
+		dcs_wr(DSI_DMA_CMD_LENGTH, total);
+		dcs_wr(DSI_DMA_SW_TRIGGER, 1u);
+		for (polls = 0; !(dcs_rd(DSI_INT_CTRL) & DSI_INT_DMA_DONE); polls++) {
+			if (polls >= DCS_DONE_SPINS + DCS_DONE_MS) {
+				if (c2q_blk) {
+					dcs_wr(DSI_TRIG_CTRL, saved_trig);
+				}
+				return "no DMA_DONE in 50 ms (wake DMA)";
+			}
+			if (polls < DCS_DONE_SPINS) {
+				IODelay(50);
+			} else {
+				IOSleep(1);
+			}
+		}
+		dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
+		dcs_wr(DSI_DMA_CMD_OFFSET, saved_off);
+		dcs_wr(DSI_DMA_CTRL, dma);
+		dcs_wr(DSI_DMA_CMD_LENGTH, saved_len);
+		if (c2q_blk) {
+			dcs_wr(DSI_TRIG_CTRL, saved_trig);
+		}
+		return NULL;
+	}
 	return "packet unsupported by TPG helper";
 }
 
-/* Note20U S6E3HAC real OLED off/sleep-in (0x28 + 0x10) and wake/display-on (0x11 + 0x29) from dtbo.img entry[7]. */
+struct c2q_dcs_cmd {
+	uint8_t dt, wait_ms, len;
+	uint16_t off;
+};
+
+/* Exact wqhd60ns (59 cmds) and fhd120hs (60 cmds) qcom,mdss-dsi-on-command from Note20U dtbo.img entry[7]. */
+static const uint8_t c2q_wqhd60ns_blob[] = {
+	0x9fu, 0xa5u, 0xa5u, 0x2cu, 0x00u, 0x00u, 0x00u, 0x11u, 0xf0u, 0x5au, 0x5au, 0xb0u, 0x0au, 0xcbu, 0xcbu, 0x25u,
+	0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0x35u, 0x00u, 0xf0u, 0x5au, 0x5au, 0x2au, 0x00u, 0x00u, 0x05u, 0x9fu, 0x2bu,
+	0x00u, 0x00u, 0x0cu, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xfcu, 0x5au, 0x5au, 0xc5u, 0x11u, 0x10u,
+	0x50u, 0x35u, 0x3eu, 0x35u, 0x3eu, 0xfcu, 0xa5u, 0xa5u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xfcu, 0x5au,
+	0x5au, 0xedu, 0x04u, 0x4cu, 0xfcu, 0xa5u, 0xa5u, 0xf0u, 0xa5u, 0xa5u, 0x01u, 0xf0u, 0x5au, 0x5au, 0xb9u, 0x08u,
+	0x0cu, 0x30u, 0x0cu, 0x3fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x11u, 0x11u, 0x03u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+	0x00u, 0x00u, 0x02u, 0x15u, 0x02u, 0x40u, 0x02u, 0x15u, 0x00u, 0x40u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au,
+	0xb0u, 0x68u, 0x91u, 0x91u, 0x09u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xb0u, 0x06u, 0x6au, 0x6au, 0x18u,
+	0x86u, 0xb1u, 0x18u, 0x86u, 0xb1u, 0x18u, 0x86u, 0xb1u, 0x00u, 0x00u, 0x00u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u,
+	0xf0u, 0x5au, 0x5au, 0xb0u, 0x0bu, 0xb1u, 0xb1u, 0x08u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au,
+	0xb0u, 0x09u, 0xf4u, 0xf4u, 0xd8u, 0xb0u, 0x4cu, 0xb5u, 0xb5u, 0x12u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0xf0u,
+	0x5au, 0x5au, 0x53u, 0x29u, 0xb5u, 0x19u, 0xcdu, 0x16u, 0x51u, 0x03u, 0xffu, 0xb0u, 0x0bu, 0x92u, 0x92u, 0x65u,
+	0xb0u, 0x10u, 0x92u, 0x92u, 0x05u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0x9fu, 0x5au, 0x5au,
+};
+static const struct c2q_dcs_cmd c2q_wqhd60ns_on[] = {
+	{ 0x29u,   0u,  3u,   0u }, { 0x29u,   0u,  4u,   3u }, { 0x05u, 120u,  1u,   7u }, { 0x29u,   0u,  3u,   8u },
+	{ 0x29u,   0u,  3u,  11u }, { 0x29u,   0u,  2u,  14u }, { 0x29u,   0u,  2u,  16u }, { 0x29u,   0u,  3u,  18u },
+	{ 0x29u,   0u,  2u,  21u }, { 0x29u,   0u,  3u,  23u }, { 0x29u,   0u,  5u,  26u }, { 0x29u,   0u,  5u,  31u },
+	{ 0x29u,   0u,  3u,  36u }, { 0x29u,   0u,  3u,  39u }, { 0x29u,   0u,  3u,  42u }, { 0x29u,   0u,  8u,  45u },
+	{ 0x29u,   0u,  3u,  53u }, { 0x29u,   0u,  3u,  56u }, { 0x29u,   0u,  3u,  59u }, { 0x29u,   0u,  3u,  62u },
+	{ 0x29u,   0u,  3u,  65u }, { 0x29u,   0u,  3u,  68u }, { 0x29u,   0u,  3u,  71u }, { 0x07u,   0u,  1u,  74u },
+	{ 0x29u,   0u,  3u,  75u }, { 0x29u,   0u, 28u,  78u }, { 0x29u,   0u,  3u, 106u }, { 0x29u,   0u,  3u, 109u },
+	{ 0x29u,   0u,  3u, 112u }, { 0x29u,   0u,  2u, 115u }, { 0x29u,   0u,  3u, 117u }, { 0x29u,   0u,  3u, 120u },
+	{ 0x29u,   0u,  3u, 123u }, { 0x29u,   0u, 13u, 126u }, { 0x29u,   0u,  2u, 139u }, { 0x29u,   0u,  3u, 141u },
+	{ 0x29u,   0u,  3u, 144u }, { 0x29u,   0u,  3u, 147u }, { 0x29u,   0u,  2u, 150u }, { 0x29u,   0u,  2u, 152u },
+	{ 0x29u,   0u,  3u, 154u }, { 0x29u,   0u,  3u, 157u }, { 0x29u,   0u,  3u, 160u }, { 0x29u,   0u,  2u, 163u },
+	{ 0x29u,   0u,  3u, 165u }, { 0x29u,   0u,  2u, 168u }, { 0x29u,   0u,  2u, 170u }, { 0x29u,   0u,  3u, 172u },
+	{ 0x29u,   0u,  3u, 175u }, { 0x29u,   0u,  2u, 178u }, { 0x29u,   0u,  4u, 180u }, { 0x29u,   0u,  3u, 184u },
+	{ 0x29u,   0u,  3u, 187u }, { 0x29u,   0u,  2u, 190u }, { 0x29u,   0u,  3u, 192u }, { 0x29u,   0u,  2u, 195u },
+	{ 0x29u,   0u,  2u, 197u }, { 0x29u,   0u,  3u, 199u }, { 0x29u,   0u,  3u, 202u },
+};
+static const uint8_t c2q_fhd120hs_blob[] = {
+	0x9fu, 0xa5u, 0xa5u, 0x2cu, 0x00u, 0x00u, 0x00u, 0x11u, 0xf0u, 0x5au, 0x5au, 0xb0u, 0x0au, 0xcbu, 0xcbu, 0x25u,
+	0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0x35u, 0x00u, 0xf0u, 0x5au, 0x5au, 0x2au, 0x00u, 0x00u, 0x04u, 0x37u, 0x2bu,
+	0x00u, 0x00u, 0x09u, 0x0bu, 0xbau, 0x02u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xfcu, 0x5au, 0x5au, 0xc5u,
+	0x11u, 0x10u, 0x50u, 0x35u, 0x3eu, 0x35u, 0x3eu, 0xfcu, 0xa5u, 0xa5u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au,
+	0xfcu, 0x5au, 0x5au, 0xedu, 0x04u, 0x4cu, 0xfcu, 0xa5u, 0xa5u, 0xf0u, 0xa5u, 0xa5u, 0x01u, 0xf0u, 0x5au, 0x5au,
+	0xb9u, 0x08u, 0x0cu, 0x30u, 0x0cu, 0x3fu, 0x00u, 0x00u, 0x00u, 0x00u, 0x11u, 0x11u, 0x03u, 0x00u, 0x00u, 0x00u,
+	0x00u, 0x00u, 0x00u, 0x00u, 0x02u, 0x15u, 0x02u, 0x40u, 0x02u, 0x15u, 0x00u, 0x40u, 0xf0u, 0xa5u, 0xa5u, 0xf0u,
+	0x5au, 0x5au, 0xb0u, 0x68u, 0x91u, 0x91u, 0x09u, 0xf0u, 0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xb0u, 0x06u, 0x6au,
+	0x6au, 0x18u, 0x86u, 0xb1u, 0x18u, 0x86u, 0xb1u, 0x18u, 0x86u, 0xb1u, 0x00u, 0x00u, 0x00u, 0xf7u, 0x0fu, 0xf0u,
+	0xa5u, 0xa5u, 0xf0u, 0x5au, 0x5au, 0xb0u, 0x0bu, 0xb1u, 0xb1u, 0x08u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0xf0u,
+	0x5au, 0x5au, 0xb0u, 0x09u, 0xf4u, 0xf4u, 0xd8u, 0xb0u, 0x4cu, 0xb5u, 0xb5u, 0x12u, 0xf7u, 0x0fu, 0xf0u, 0xa5u,
+	0xa5u, 0xf0u, 0x5au, 0x5au, 0x53u, 0x29u, 0xb5u, 0x19u, 0xcdu, 0x16u, 0x51u, 0x03u, 0xffu, 0xb0u, 0x0bu, 0x92u,
+	0x92u, 0x65u, 0xb0u, 0x10u, 0x92u, 0x92u, 0x05u, 0xf7u, 0x0fu, 0xf0u, 0xa5u, 0xa5u, 0x9fu, 0x5au, 0x5au,
+};
+static const struct c2q_dcs_cmd c2q_fhd120hs_on[] = {
+	{ 0x29u,   0u,  3u,   0u }, { 0x29u,   0u,  4u,   3u }, { 0x05u, 120u,  1u,   7u }, { 0x29u,   0u,  3u,   8u },
+	{ 0x29u,   0u,  3u,  11u }, { 0x29u,   0u,  2u,  14u }, { 0x29u,   0u,  2u,  16u }, { 0x29u,   0u,  3u,  18u },
+	{ 0x29u,   0u,  2u,  21u }, { 0x29u,   0u,  3u,  23u }, { 0x29u,   0u,  5u,  26u }, { 0x29u,   0u,  5u,  31u },
+	{ 0x29u,   0u,  2u,  36u }, { 0x29u,   0u,  3u,  38u }, { 0x29u,   0u,  3u,  41u }, { 0x29u,   0u,  3u,  44u },
+	{ 0x29u,   0u,  8u,  47u }, { 0x29u,   0u,  3u,  55u }, { 0x29u,   0u,  3u,  58u }, { 0x29u,   0u,  3u,  61u },
+	{ 0x29u,   0u,  3u,  64u }, { 0x29u,   0u,  3u,  67u }, { 0x29u,   0u,  3u,  70u }, { 0x29u,   0u,  3u,  73u },
+	{ 0x07u,   0u,  1u,  76u }, { 0x29u,   0u,  3u,  77u }, { 0x29u,   0u, 28u,  80u }, { 0x29u,   0u,  3u, 108u },
+	{ 0x29u,   0u,  3u, 111u }, { 0x29u,   0u,  3u, 114u }, { 0x29u,   0u,  2u, 117u }, { 0x29u,   0u,  3u, 119u },
+	{ 0x29u,   0u,  3u, 122u }, { 0x29u,   0u,  3u, 125u }, { 0x29u,   0u, 13u, 128u }, { 0x29u,   0u,  2u, 141u },
+	{ 0x29u,   0u,  3u, 143u }, { 0x29u,   0u,  3u, 146u }, { 0x29u,   0u,  3u, 149u }, { 0x29u,   0u,  2u, 152u },
+	{ 0x29u,   0u,  2u, 154u }, { 0x29u,   0u,  3u, 156u }, { 0x29u,   0u,  3u, 159u }, { 0x29u,   0u,  3u, 162u },
+	{ 0x29u,   0u,  2u, 165u }, { 0x29u,   0u,  3u, 167u }, { 0x29u,   0u,  2u, 170u }, { 0x29u,   0u,  2u, 172u },
+	{ 0x29u,   0u,  3u, 174u }, { 0x29u,   0u,  3u, 177u }, { 0x29u,   0u,  2u, 180u }, { 0x29u,   0u,  4u, 182u },
+	{ 0x29u,   0u,  3u, 186u }, { 0x29u,   0u,  3u, 189u }, { 0x29u,   0u,  2u, 192u }, { 0x29u,   0u,  3u, 194u },
+	{ 0x29u,   0u,  2u, 197u }, { 0x29u,   0u,  2u, 199u }, { 0x29u,   0u,  3u, 201u }, { 0x29u,   0u,  3u, 204u },
+};
+
+/* Note20U S6E3HAC real OLED off/sleep-in (0x28 + 0x10) and full wake/display-on replay from dtbo.img entry[7]. */
 static bool
 dcs_c2q_set_sleep(bool sleep_in)
 {
@@ -366,17 +512,10 @@ dcs_c2q_set_sleep(bool sleep_in)
 	static const uint8_t p_b0_30[] = { 0xb0, 0x30, 0xf4 };
 	static const uint8_t p_f4_a8[] = { 0xf4, 0xa8 };
 	static const uint8_t p_b0_0a[] = { 0xb0, 0x0a, 0xcb };
-	static const uint8_t p_b0_0b[] = { 0xb0, 0x0b, 0xb1 };
-	static const uint8_t p_b1_08[] = { 0xb1, 0x08 };
-	static const uint8_t p_b0_09[] = { 0xb0, 0x09, 0xf4 };
-	static const uint8_t p_f4_d8[] = { 0xf4, 0xd8 };
 	static const uint8_t p_cb_65[] = { 0xcb, 0x65 };
-	static const uint8_t p_cb_25[] = { 0xcb, 0x25 };
 	static const uint8_t p_f7_0f[] = { 0xf7, 0x0f };
-	static const uint8_t p_2c_00[] = { 0x2c, 0x00, 0x00, 0x00 };
 	static const uint8_t p_28[] = { 0x28 };
 	static const uint8_t p_10[] = { 0x10 };
-	static const uint8_t p_11[] = { 0x11 };
 	static const uint8_t p_29[] = { 0x29 };
 	static const struct { uint8_t dt; uint8_t wait_ms; uint8_t len; const uint8_t *p; } off_seq[] = {
 		{ 0x29, 0, 3, p_9f_un }, { 0x29, 0, 3, p_f0_un }, { 0x29, 0, 3, p_b0_6a },
@@ -385,15 +524,6 @@ dcs_c2q_set_sleep(bool sleep_in)
 		{ 0x05, 0, 1, p_10 }, { 0x29, 10, 3, p_9f_lk }, { 0x29, 0, 3, p_f0_un },
 		{ 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_65 }, { 0x29, 0, 2, p_f7_0f },
 		{ 0x29, 120, 3, p_f0_lk },
-	};
-	/* Restore b1/f4 alongside cb matching dtbo.img entry[7] wqhd60ns on-command. */
-	static const struct { uint8_t dt; uint8_t wait_ms; uint8_t len; const uint8_t *p; } wake_seq[] = {
-		{ 0x29, 0, 3, p_9f_un }, { 0x29, 0, 4, p_2c_00 }, { 0x05, 120, 1, p_11 },
-		{ 0x29, 0, 3, p_f0_un }, { 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_25 },
-		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_b0_0b }, { 0x29, 0, 2, p_b1_08 },
-		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_b0_09 }, { 0x29, 0, 2, p_f4_d8 },
-		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_f0_lk }, { 0x05, 0, 1, p_29 },
-		{ 0x29, 0, 3, p_9f_lk },
 	};
 	const char *why = NULL;
 
@@ -418,15 +548,35 @@ dcs_c2q_set_sleep(bool sleep_in)
 		if (!dcs.c2qAsleep) {
 			return true;
 		}
-		for (unsigned i = 0; i < sizeof(wake_seq) / sizeof(wake_seq[0]) && why == NULL; i++) {
-			why = dcs_send_bytes(wake_seq[i].dt, wake_seq[i].p, wake_seq[i].len);
-			if (why == NULL && wake_seq[i].wait_ms != 0) {
-				IOSleep(wake_seq[i].wait_ms);
+		const uint8_t *blob = gC2qFhd120Active ? c2q_fhd120hs_blob : c2q_wqhd60ns_blob;
+		const struct c2q_dcs_cmd *seq = gC2qFhd120Active ? c2q_fhd120hs_on : c2q_wqhd60ns_on;
+		unsigned cnt = gC2qFhd120Active
+		    ? (unsigned)(sizeof(c2q_fhd120hs_on) / sizeof(c2q_fhd120hs_on[0]))
+		    : (unsigned)(sizeof(c2q_wqhd60ns_on) / sizeof(c2q_wqhd60ns_on[0]));
+		for (unsigned i = 0; i < cnt && why == NULL; i++) {
+			const uint8_t *pay = blob + seq[i].off;
+			/* Skip embedded default 0x51; dcs_write() restores the exact active level right after. */
+			if (seq[i].dt == 0x29u && seq[i].len == 3u && pay[0] == 0x51u) {
+				continue;
+			}
+			why = dcs_send_bytes(seq[i].dt, pay, seq[i].len);
+			if (why == NULL && seq[i].wait_ms != 0u) {
+				IOSleep(seq[i].wait_ms);
 			}
 		}
 		if (why == NULL) {
+			why = dcs_send_bytes(0x29u, p_9f_un, sizeof(p_9f_un));
+		}
+		if (why == NULL) {
+			why = dcs_send_bytes(0x05u, p_29, sizeof(p_29));
+		}
+		if (why == NULL) {
+			why = dcs_send_bytes(0x29u, p_9f_lk, sizeof(p_9f_lk));
+		}
+		if (why == NULL) {
 			dcs.c2qAsleep = false;
-			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC wake-out (0x11/0x29) OK\n");
+			IOLog("MiniIOMobileFramebuffer: dcs: c2q S6E3HAC wake-out (%s %u cmds + 0x29) OK\n",
+			    gC2qFhd120Active ? "fhd120hs" : "wqhd60ns", cnt);
 			return true;
 		}
 	}

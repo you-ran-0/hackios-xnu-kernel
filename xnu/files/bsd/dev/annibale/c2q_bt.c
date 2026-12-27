@@ -22,18 +22,27 @@ static void
 c2q_bt_worker(void *arg, wait_result_t wr __unused)
 {
 	uint32_t enable = (uint32_t)(uintptr_t)arg;
+	uint32_t step_cap = 9u;
+	(void)PE_parse_boot_argn("c2q_bt_step", &step_cap, sizeof(step_cap));
 
+	c2q_bt_mark("[B1]");
 	if (enable >= 3u) {
 		annibale_bt_ios_set_uart_ops(&c2q_bt_uart_ops);
 		annibale_bt_ios_early();
 	}
-	if (!c2q_bt_clocks_enable()) {
+	if (step_cap < 2u || !c2q_bt_clocks_enable()) {
 		if (enable >= 3u) {
 			annibale_bt_ios_ended();
 		}
 		thread_terminate(current_thread());
 		return;
 	}
+	if (step_cap < 4u) {
+		printf("c2q_bt: stopped at step_cap=%u after clocks_enable\n", step_cap);
+		thread_terminate(current_thread());
+		return;
+	}
+	c2q_bt_mark("[B4]");
 	uint32_t rev = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_FW_REV_RO);
 	uint32_t proto = (rev >> 8) & 0xffu;
 	uint32_t if_dis = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_IF_DISABLE_RO);
@@ -46,6 +55,12 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 		thread_terminate(current_thread());
 		return;
 	}
+	if (step_cap < 5u) {
+		printf("c2q_bt: stopped at step_cap=%u after fw_rev\n", step_cap);
+		thread_terminate(current_thread());
+		return;
+	}
+	c2q_bt_mark("[B5]");
 	/* Configure qup6 UART pins (GPIO16..19 NORTH) and pulse BCM4375 reset (GPIO76) + wake (GPIO124). */
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_CTS, C2Q_BT_FUNC_QUP6, 1u, 2u, false, false);
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_PIN_RFR, C2Q_BT_FUNC_QUP6, 0u, 2u, true, false);
@@ -56,6 +71,12 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	IOSleep(50);
 	c2q_bt_gpio_cfg(g_c2q_bt.north, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, true);
 	IOSleep(150);
+	if (step_cap < 6u) {
+		printf("c2q_bt: stopped at step_cap=%u after GPIO reset\n", step_cap);
+		thread_terminate(current_thread());
+		return;
+	}
+	c2q_bt_mark("[B6]");
 
 	uint32_t cts = 0u;
 	(void)PE_parse_boot_argn("c2q_bt_cts", &cts, sizeof(cts));

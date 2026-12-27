@@ -24,6 +24,15 @@ extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
     void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_unmask(uint32_t intid);
 extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+extern void loader_log_putc(char c);
+
+static void
+c2q_bt_mark(const char *tag)
+{
+	while (*tag != '\0') {
+		loader_log_putc(*tag++);
+	}
+}
 
 #define C2Q_GCC_PHYS            0x00100000UL
 #define C2Q_BT_GCC_VOTE         0x52008u
@@ -167,11 +176,13 @@ c2q_bt_clocks_running(void)
 static bool
 c2q_bt_clocks_enable(void)
 {
+	c2q_bt_mark("[B2]");
 	uint32_t vote = c2q_bt_rd(g_c2q_bt.gcc52, C2Q_BT_GCC_VOTE & 0xfffu);
 	uint32_t want = C2Q_BT_VOTE_M_AHB | C2Q_BT_VOTE_S_AHB | C2Q_BT_VOTE_S6;
 	if ((vote & want) != want) {
 		c2q_bt_wr(g_c2q_bt.gcc52, C2Q_BT_GCC_VOTE & 0xfffu, vote | want);
 	}
+	c2q_bt_mark("[B3]");
 	for (unsigned i = 0; i < 50u; i++) {
 		if (c2q_bt_clocks_running()) {
 			return true;
@@ -372,14 +383,17 @@ static const struct annibale_bt_uart_ops c2q_bt_uart_ops = {
 static bool
 c2q_bt_uart_hw_init(bool honor_cts)
 {
+	c2q_bt_mark("[B7]");
 	uint32_t cgc = c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_CGC_CTRL);
 	c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_CGC_CTRL, cgc | 0x7fu);
 	if ((c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_CGC_CTRL) & 0x7fu) != 0x7fu) {
 		return false;
 	}
+	c2q_bt_mark("[B8]");
 	if (!c2q_bt_set_baud(115200u)) {
 		return false;
 	}
+	c2q_bt_mark("[B9]");
 	for (unsigned tries = 0; tries < 2u && (c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_STATUS) & (C2Q_M_ACTIVE | C2Q_S_ACTIVE)) != 0u; tries++) {
 		c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_M_CMD_CTRL, tries == 0u ? 4u : 2u);
 		c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_S_CMD_CTRL, tries == 0u ? 4u : 2u);

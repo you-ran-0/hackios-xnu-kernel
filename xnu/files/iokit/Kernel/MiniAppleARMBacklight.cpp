@@ -607,38 +607,44 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		tkey = value_key;
 		traw = v;
 		if (v == 0) {
-			bool may = bl_may_write(from_service);
-			uint32_t want_before = MiniIOMobileFramebufferDCSWanted();
+			uint32_t slider_sleep = 0u;
+			(void)PE_parse_boot_argn("bl_slider_sleep", &slider_sleep, sizeof(slider_sleep));
+			if (annibale_platform_is_c2q() && slider_sleep == 0u) {
+				v = bl_value_min();
+			} else {
+				bool may = bl_may_write(from_service);
+				uint32_t want_before = MiniIOMobileFramebufferDCSWanted();
 
-			if (from_service) {
-				bl.service_off = true;
+				if (from_service) {
+					bl.service_off = true;
+				}
+				if (may && bl.def_pending) {
+					/* the panel goes dark: a held-back positive request must not relight it */
+					bl_def_drop(from_service, who);
+				}
+				/*
+				 * The relight after a dark panel may restate the brightness from before it in whole
+				 * nits; with the 16.16 reference forgotten it cannot be mistaken for a duplicate and
+				 * suppressed, which would leave the panel dark.
+				 */
+				bl.precise_valid = false;
+				if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
+					annibale_backlight_level = 0;
+					MiniIOMobileFramebufferDim(0);
+				}
+				snprintf(bl.line + used, sizeof(bl.line) - used,
+				    "; panel off (value 0), keeping %llu.%03llu nits%s",
+				    bl.last_millinits / 1000, bl.last_millinits % 1000,
+				    may ? "" : ", not written");
+				bl_log();
+				if (annibale_bl_trace != 0) {
+					annibale_tl("tl: B %s %s %s=0 off want %u>%u %s at %llu\n",
+					    from_service ? "svc" : "mfb", who, tkey,
+					    want_before, MiniIOMobileFramebufferDCSWanted(), may ? "off" : "blk",
+					    bl_micros(mach_absolute_time()));
+				}
+				return;
 			}
-			if (may && bl.def_pending) {
-				/* the panel goes dark: a held-back positive request must not relight it */
-				bl_def_drop(from_service, who);
-			}
-			/*
-			 * The relight after a dark panel may restate the brightness from before it in whole
-			 * nits; with the 16.16 reference forgotten it cannot be mistaken for a duplicate and
-			 * suppressed, which would leave the panel dark.
-			 */
-			bl.precise_valid = false;
-			if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
-				annibale_backlight_level = 0;
-				MiniIOMobileFramebufferDim(0);
-			}
-			snprintf(bl.line + used, sizeof(bl.line) - used,
-			    "; panel off (value 0), keeping %llu.%03llu nits%s",
-			    bl.last_millinits / 1000, bl.last_millinits % 1000,
-			    may ? "" : ", not written");
-			bl_log();
-			if (annibale_bl_trace != 0) {
-				annibale_tl("tl: B %s %s %s=0 off want %u>%u %s at %llu\n",
-				    from_service ? "svc" : "mfb", who, tkey,
-				    want_before, MiniIOMobileFramebufferDCSWanted(), may ? "off" : "blk",
-				    bl_micros(mach_absolute_time()));
-			}
-			return;
 		}
 		v = v < bl_value_min() ? bl_value_min() : v > bl_value_max() ? bl_value_max() : v;
 		millinits = kBLMilliNitsMin + (v - bl_value_min()) * (kBLMilliNitsMax - kBLMilliNitsMin) / (bl_value_max() - bl_value_min());

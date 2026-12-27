@@ -19,10 +19,20 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
+#include "c2q_rpmh.inc"
 
 extern void IOSleep(unsigned int milliseconds);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern uint64_t kvtophys(vm_offset_t va);
+extern void loader_log_putc(char c);
+
+static void
+c2q_w_mark(const char *tag)
+{
+	while (*tag != '\0') {
+		loader_log_putc(*tag++);
+	}
+}
 
 #define C2Q_W_TLMM_SOUTH        0x0f500000UL
 #define C2Q_W_TLMM_NORTH        0x0f900000UL
@@ -270,17 +280,38 @@ c2q_w_map_pcie(void)
 static bool
 c2q_w_pcie_bringup(void)
 {
+	uint32_t step_cap = 9u;
+	(void)PE_parse_boot_argn("c2q_wifi_step", &step_cap, sizeof(step_cap));
+	c2q_w_mark("[W0]");
 	if (!c2q_w_map_pcie()) {
 		printf("c2q_wifi: PCIe0 MMIO map failed\n");
 		return false;
 	}
+	if (step_cap < 1u) {
+		return false;
+	}
+	/* Power SM8250 PCIe0 rails & NoC BCM verified from Note20U live.dtb (/soc/qcom,pcie@1c00000). */
+	c2q_w_mark("[W1]");
+	(void)c2q_rpmh_rail_level("cx.lvl", 0x100u);
+	(void)c2q_rpmh_supply("ldoa9", 1200u, true);
+	(void)c2q_rpmh_supply("ldoa5", 880u, true);
+	if (!c2q_rpmh_bcm_vote("SN12", 1u, 1u)) {
+		printf("c2q_wifi: SN12 BCM vote failed; aborting before PCIe0 MMIO\n");
+		return false;
+	}
+	IOSleep(2);
+	if (step_cap < 2u) {
+		return false;
+	}
 	/* Power BCM4375 via wl_reg_on (GPIO90), hold PERST (GPIO79) low, enable CLKREQ (GPIO80). */
+	c2q_w_mark("[W2]");
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_PCIE0_PERST_GPIO, 0u, 1u, 2u, true, false);
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_PCIE0_CLKREQ_GPIO, C2Q_FUNC_PCIE0, 3u, 2u, false, false);
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_WL_REG_ON_GPIO, 0u, 3u, 16u, true, true);
 	IOSleep(10);
 
 	/* Enable PCIe0 GDSC + clocks + BCR resets */
+	c2q_w_mark("[W3]");
 	c2q_w_set(c2q_w_gcc(C2Q_W_PCIE0_GDSCR), C2Q_W_GDSC_COLLAPSE, 0u);
 	bool gdsc_ok = false;
 	for (unsigned i = 0u; i < 50u; i++) {
@@ -312,6 +343,10 @@ c2q_w_pcie_bringup(void)
 	c2q_w_wr(c2q_w_gcc(C2Q_W_PCIE0_PHY_BCR), 1u); IOSleep(1); c2q_w_wr(c2q_w_gcc(C2Q_W_PCIE0_PHY_BCR), 0u); IOSleep(1);
 
 	/* PARF root complex + Note20U 99-entry PHY init */
+	if (step_cap < 4u) {
+		return false;
+	}
+	c2q_w_mark("[W4]");
 	c2q_w_wr(g_c2q_wifi.parf + C2Q_PARF_DEV_TYPE, 0x4u);
 	c2q_w_set(g_c2q_wifi.parf + C2Q_PARF_PM_CTRL, 1u << 5, 0u);
 	c2q_w_set(g_c2q_wifi.parf + C2Q_PARF_PHY_CTRL, 1u, 0u);
@@ -336,6 +371,7 @@ c2q_w_pcie_bringup(void)
 		printf("c2q_wifi: PHY not ready (status=%#x; check vreg rails)\n", phy_st);
 		return false;
 	}
+	c2q_w_mark("[W5]");
 	printf("c2q_wifi: PCIe0 PHY ready (status=%#x)\n", phy_st);
 	IOSleep(10); /* live.dtb qcom,ep-latency = 10 ms */
 	c2q_w_gpio(g_c2q_wifi.north, C2Q_PCIE0_PERST_GPIO, 0u, 1u, 2u, true, true);
@@ -440,6 +476,7 @@ c2q_w_pcie_bringup(void)
 static bool
 c2q_w_smmu_probe(void)
 {
+	c2q_w_mark("[W6]");
 	g_c2q_wifi.smmu = ml_io_map(C2Q_APPS_SMMU_PHYS, C2Q_APPS_SMMU_SIZE);
 	if (!g_c2q_wifi.smmu) {
 		printf("c2q_wifi: APPS SMMU map failed\n");

@@ -69,7 +69,6 @@
 #define C2Q_FHD_HALF_W          540u
 #define C2Q_DMA_SCRATCH_OFF     0x00f00000u
 
-static bool gC2qFhd120Active;
 static struct {
 	bool saved;
 	vm_offset_t dsi;
@@ -417,9 +416,9 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		return true;
 	}
 	if (want_vrr120) {
-		bool skip_nop = (gFhd120 & 512u) != 0u;
 		for (unsigned i = 0; i < sizeof(vrr) / sizeof(vrr[0]) && why == NULL; i++) {
-			if (skip_nop && vrr[i].n == 1u && vrr[i].p[0] == 0u) {
+			/* vrr[3] (1-byte 0x00) is a DT NOP delimiter, not a valid DCS packet. */
+			if (vrr[i].n == 1u && vrr[i].p[0] == 0u) {
 				continue;
 			}
 			bool dma_it = use_dma_long && vrr[i].n >= 16u;

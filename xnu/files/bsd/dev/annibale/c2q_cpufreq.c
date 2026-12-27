@@ -31,6 +31,9 @@
 #include <sys/annibale_input.h>
 #include <sys/systm.h>
 
+#define C2Q_RPMH_IMPL
+#include "c2q_rpmh.inc"
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void loader_log_line(const char *line);
 extern bool disable_serial_output;
@@ -578,6 +581,7 @@ c2q_cpufreq_init(void)
 	for (uint32_t d = 0; d < C2Q_DOMAINS; d++) {
 		c2q_epss_probe_domain(d, cap_mhz);
 	}
+	c2q_ddr_raise();
 
 	c2q_governing = (c2q_cf_mode == 1u || c2q_cf_mode == 3u);
 	if (c2q_governing) {
