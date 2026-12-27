@@ -318,7 +318,12 @@ c2q_w_bcmdhd_phase2a(void)
 		return false;
 	}
 	uint32_t p2step = 6u;
+	uint32_t ramsize = C2Q_BCM4375_RAMSIZE;
 	(void)PE_parse_boot_argn("c2q_wifi_p2step", &p2step, sizeof(p2step));
+	(void)PE_parse_boot_argn("c2q_wifi_ramsize", &ramsize, sizeof(ramsize));
+	if (ramsize < 0x140000u || ramsize > 0x280000u) {
+		ramsize = C2Q_BCM4375_RAMSIZE;
+	}
 	/* Disable ASPM L0s/L1 on EP link control (0xbc) for clean FW boot. */
 	c2q_w_mark("[P0]");
 	uint32_t lsc = c2q_w_rd(g_c2q_wifi.conf + 0xbcu);
@@ -401,7 +406,7 @@ c2q_w_bcmdhd_phase2a(void)
 	uint64_t fw_sz = 0u, nv_sz = 0u;
 	int fw_disk = -1, nv_disk = -1;
 	const uint8_t *fw = annibale_image_file("fw", "bcmdhd_sta.bin_b1", &fw_sz, &fw_disk);
-	if (!fw || fw_sz < 64u || fw_sz > C2Q_BCM4375_RAMSIZE - 0x4000u) {
+	if (!fw || fw_sz < 64u || fw_sz > ramsize - 0x4000u) {
 		printf("c2q_wifi: p2a missing/bad fw/bcmdhd_sta.bin_b1 (sz=%llu)\n",
 		    (unsigned long long)fw_sz);
 		return false;
@@ -426,7 +431,7 @@ c2q_w_bcmdhd_phase2a(void)
 	}
 	nv_buf = (uint8_t *)nv_va;
 	uint32_t nv_len = c2q_b_nvram_strip(nv_raw, (uint32_t)nv_sz, nv_buf, 32768u);
-	if (nv_len == 0u || fw_sz + nv_len + 16u > C2Q_BCM4375_RAMSIZE) {
+	if (nv_len == 0u || fw_sz + nv_len + 16u > ramsize) {
 		kmem_free(kernel_map, nv_va, round_page(32768u));
 		printf("c2q_wifi: p2a nvram strip failed (len=%u)\n", nv_len);
 		return false;
@@ -440,14 +445,14 @@ c2q_w_bcmdhd_phase2a(void)
 		return false;
 	}
 	c2q_w_mark("[P4a]");
-	uint32_t top_slot = C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - 4u;
+	uint32_t top_slot = C2Q_BCM4375_RAMBASE + ramsize - 4u;
 	uint32_t tcm0 = c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE);
 	c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE, 0x5aa51234u);
 	uint32_t tcm_chk = c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE);
 	c2q_b_tcm_wr32(C2Q_BCM4375_RAMBASE, tcm0);
 	uint32_t top0 = c2q_b_tcm_rd32(top_slot);
-	printf("c2q_wifi: p2a BAR2 probe rambase=%#x old=%#x chk=%#x top=%#x\n",
-	    C2Q_BCM4375_RAMBASE, tcm0, tcm_chk, top0);
+	printf("c2q_wifi: p2a BAR2 probe rambase=%#x ramsize=%#x old=%#x chk=%#x top=%#x\n",
+	    C2Q_BCM4375_RAMBASE, ramsize, tcm0, tcm_chk, top0);
 	if (p2step < 5u) {
 		kmem_free(kernel_map, nv_va, round_page(32768u));
 		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 probe\n", p2step);
@@ -458,7 +463,7 @@ c2q_w_bcmdhd_phase2a(void)
 	    (unsigned long long)fw_sz, fw_disk, resetvec, nv_name, nv_len, C2Q_BCM4375_RAMBASE);
 	c2q_b_tcm_copy_to(C2Q_BCM4375_RAMBASE, fw, (uint32_t)fw_sz);
 	c2q_b_tcm_wr32(top_slot, 0u);
-	uint32_t nv_at = C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE - nv_len;
+	uint32_t nv_at = C2Q_BCM4375_RAMBASE + ramsize - nv_len;
 	c2q_b_tcm_copy_to(nv_at, nv_buf, nv_len);
 	kmem_free(kernel_map, nv_va, round_page(32768u));
 	__builtin_arm_dsb(0xf);
@@ -471,26 +476,48 @@ c2q_w_bcmdhd_phase2a(void)
 	c2q_w_mark("[P5]");
 
 	/* Release ARM core reset (brcmf_pcie_buscore_activate writes rstvec to TCM offset 0). */
+	uint32_t tcm0_pre = c2q_b_tcm_rd32(0u);
 	if (is_ca7) {
 		c2q_b_resetcore(arm, 0u, 0u, 0u);
 	} else {
 		c2q_b_tcm_wr32(0u, resetvec);
+		__builtin_arm_dsb(0xf);
 		c2q_b_resetcore(arm, C2Q_ARMCR4_IOCTL_CPUHALT, 0u, 0u);
 	}
+	uint32_t tcm0_post = c2q_b_tcm_rd32(0u);
 
 	uint32_t shared_addr = 0u;
 	for (unsigned ms = 0u; ms < 3000u; ms += 10u) {
 		IOSleep(10);
 		uint32_t v = c2q_b_tcm_rd32(top_slot);
 		if (v != 0u && v != 0xffffffffu &&
-		    v >= C2Q_BCM4375_RAMBASE && v < C2Q_BCM4375_RAMBASE + C2Q_BCM4375_RAMSIZE) {
+		    v >= C2Q_BCM4375_RAMBASE && v < C2Q_BCM4375_RAMBASE + ramsize) {
 			shared_addr = v;
 			break;
 		}
 	}
 	if (shared_addr == 0u) {
-		printf("c2q_wifi: p2a shared_addr timeout (top=%#x fw0=%#x)\n",
-		    c2q_b_tcm_rd32(top_slot), c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE));
+		uint32_t pcie_is = (pcie2->rev >= 64u) ? c2q_b_win_rd(pcie2->base + 0xc10u) : c2q_b_win_rd(pcie2->base + 0x020u);
+		uint32_t pcie_mb = (pcie2->rev >= 64u) ? c2q_b_win_rd(pcie2->base + C2Q_PCIE2_64_MAILBOXINT) : c2q_b_win_rd(pcie2->base + C2Q_PCIE2_MAILBOXINT);
+		printf("c2q_wifi: p2a shared_addr timeout (top=%#x fw0=%#x nv0=%#x nv_end=%#x tcm0=%#x->%#x/%#x/%#x/%#x arm=%#x/%#x pcie=%#x/%#x)\n",
+		    c2q_b_tcm_rd32(top_slot), c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE),
+		    c2q_b_tcm_rd32(nv_at), c2q_b_tcm_rd32(nv_at + nv_len - 4u),
+		    tcm0_pre, tcm0_post, c2q_b_tcm_rd32(4u), c2q_b_tcm_rd32(8u), c2q_b_tcm_rd32(12u),
+		    c2q_b_win_rd(arm->wrap + C2Q_BCMA_IOCTL), c2q_b_win_rd(arm->wrap + C2Q_BCMA_RESET_CTL),
+		    pcie_is, pcie_mb);
+		static const uint32_t probe_szs[] = { 0x140000u, 0x160000u, 0x180000u, 0x190000u, 0x1a0000u, 0x1c0000u, 0x200000u, 0x240000u, 0x280000u };
+		for (unsigned k = 0u; k < sizeof(probe_szs) / sizeof(probe_szs[0]); k++) {
+			uint32_t slot = C2Q_BCM4375_RAMBASE + probe_szs[k] - 4u;
+			uint32_t val = c2q_b_tcm_rd32(slot);
+			if (val != 0u && val != 0xffffffffu) {
+				printf("c2q_wifi: p2a probe sz=%#x slot=%#x val=%#x\n", probe_szs[k], slot, val);
+			}
+		}
+		printf("c2q_wifi: p2a arm_regs 00=%#x 04=%#x 08=%#x 0c=%#x 40=%#x 44=%#x 48=%#x\n",
+		    c2q_b_win_rd(arm->base + 0x00u), c2q_b_win_rd(arm->base + 0x04u),
+		    c2q_b_win_rd(arm->base + 0x08u), c2q_b_win_rd(arm->base + 0x0cu),
+		    c2q_b_win_rd(arm->base + 0x40u), c2q_b_win_rd(arm->base + 0x44u),
+		    c2q_b_win_rd(arm->base + 0x48u));
 		return false;
 	}
 	uint32_t flags = c2q_b_tcm_rd32(shared_addr + C2Q_SH_FLAGS);
