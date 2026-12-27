@@ -119,6 +119,7 @@ static struct {
 	int             state;
 	bool            canRead;
 	bool            c2qAsleep;
+	bool            wantSet;
 	uint32_t        sent;           /* the last value written, 0 none */
 	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
 	uint64_t        sentAt;         /* (atomic) */
@@ -196,7 +197,8 @@ dcs_frames(void)
 static const char *
 dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 {
-	uint32_t dma, reg390, saved, enables;
+	uint32_t dma, reg390, saved, saved_trig, enables;
+	bool c2q_blk = false;
 	unsigned polls;
 
 	if ((dcs_rd(DSI_CTRL) & DSI_CTRL_ON) != DSI_CTRL_ON) {
@@ -214,7 +216,18 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	dma = dcs_rd(DSI_DMA_CTRL);
 	reg390 = dcs_rd(DSI_REG_390);
 	saved = dcs_rd(DSI_DMA_CMD_LENGTH);
+	saved_trig = dcs_rd(DSI_TRIG_CTRL);
 	enables = dcs_rd(DSI_INT_CTRL) & DSI_INT_ENABLES;
+	if (annibale_platform_is_c2q()) {
+		/* Avoid colliding with an in-flight MDP frame transfer on SM8250 DSI0 v2.4. */
+		for (polls = 0; polls < 40u && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0u; polls++) {
+			IODelay(100);
+		}
+		if ((saved_trig & DSI_TRIG_BLOCK_IN_FRAME) == 0u) {
+			dcs_wr(DSI_TRIG_CTRL, saved_trig | DSI_TRIG_BLOCK_IN_FRAME);
+			c2q_blk = true;
+		}
+	}
 	dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
 	dcs_wr(DSI_TPG_CTRL, DSI_TPG_CMD_FIFO);
 	for (unsigned i = 0; i < n; i++) {
@@ -230,6 +243,9 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	/* up to a frame's transfer (7.3 ms, qcom,mdss-mdp-transfer-time-us) before the gap the packet goes in */
 	for (polls = 0; !(dcs_rd(DSI_INT_CTRL) & DSI_INT_DMA_DONE); polls++) {
 		if (polls >= DCS_DONE_SPINS + DCS_DONE_MS) {
+			if (c2q_blk) {
+				dcs_wr(DSI_TRIG_CTRL, saved_trig);
+			}
 			return "no DMA_DONE in 50 ms";
 		}
 		if (polls < DCS_DONE_SPINS) {
@@ -246,6 +262,9 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	dcs_wr(DSI_DMA_CTRL, dma);
 	dcs_wr(DSI_REG_390, reg390);
 	dcs_wr(DSI_DMA_CMD_LENGTH, saved);
+	if (c2q_blk) {
+		dcs_wr(DSI_TRIG_CTRL, saved_trig);
+	}
 	return NULL;
 }
 
@@ -347,6 +366,10 @@ dcs_c2q_set_sleep(bool sleep_in)
 	static const uint8_t p_b0_30[] = { 0xb0, 0x30, 0xf4 };
 	static const uint8_t p_f4_a8[] = { 0xf4, 0xa8 };
 	static const uint8_t p_b0_0a[] = { 0xb0, 0x0a, 0xcb };
+	static const uint8_t p_b0_0b[] = { 0xb0, 0x0b, 0xb1 };
+	static const uint8_t p_b1_08[] = { 0xb1, 0x08 };
+	static const uint8_t p_b0_09[] = { 0xb0, 0x09, 0xf4 };
+	static const uint8_t p_f4_d8[] = { 0xf4, 0xd8 };
 	static const uint8_t p_cb_65[] = { 0xcb, 0x65 };
 	static const uint8_t p_cb_25[] = { 0xcb, 0x25 };
 	static const uint8_t p_f7_0f[] = { 0xf7, 0x0f };
@@ -363,9 +386,12 @@ dcs_c2q_set_sleep(bool sleep_in)
 		{ 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_65 }, { 0x29, 0, 2, p_f7_0f },
 		{ 0x29, 120, 3, p_f0_lk },
 	};
+	/* Restore b1/f4 alongside cb matching dtbo.img entry[7] wqhd60ns on-command. */
 	static const struct { uint8_t dt; uint8_t wait_ms; uint8_t len; const uint8_t *p; } wake_seq[] = {
 		{ 0x29, 0, 3, p_9f_un }, { 0x29, 0, 4, p_2c_00 }, { 0x05, 120, 1, p_11 },
 		{ 0x29, 0, 3, p_f0_un }, { 0x29, 0, 3, p_b0_0a }, { 0x29, 0, 2, p_cb_25 },
+		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_b0_0b }, { 0x29, 0, 2, p_b1_08 },
+		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_b0_09 }, { 0x29, 0, 2, p_f4_d8 },
 		{ 0x29, 0, 2, p_f7_0f }, { 0x29, 0, 3, p_f0_lk }, { 0x05, 0, 1, p_29 },
 		{ 0x29, 0, 3, p_9f_lk },
 	};
@@ -583,7 +609,7 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
-	if (dcs.state == DCS_READY && want != dcs.sent && (want != 0 || annibale_platform_is_c2q())) {
+	if (dcs.state == DCS_READY && want != dcs.sent && (want != 0 || (annibale_platform_is_c2q() && dcs.wantSet))) {
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (flip_resume_probe_locked("dcs-write", false)) {
@@ -627,6 +653,7 @@ MiniIOMobileFramebufferDCS(uint32_t value)
 	if (gDcs < 4 || (dcs.state != DCS_START && dcs.state != DCS_READY)) {
 		return false;
 	}
+	__atomic_store_n(&dcs.wantSet, true, __ATOMIC_RELEASE);
 	__atomic_store_n(&dcs.want, value, __ATOMIC_RELEASE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;

@@ -28,6 +28,7 @@ extern "C" void loader_set_scanout_pa(uint64_t pa);
 extern "C" void loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t height, uint32_t stride, uint32_t format);
 static void dpu_scale_report_scanout(uint64_t pa);
 static void c2q_fhd120_probe(void);
+static void c2q_fhd120_restore_wqhd(void);
 
 static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
 static TUNABLE(uint32_t, gAutoRefresh, "fb_autorefresh", 1);
@@ -762,6 +763,7 @@ MiniIOMobileFramebufferQuiesce(void)
 		flip_wr(FLIP_INTF(flip.intf) + FLIP_INTF_AUTOREFRESH, flip.saved_autorefresh);
 		flip.saved_autorefresh = 0;
 	}
+	c2q_fhd120_restore_wqhd();
 	loader_set_scanout_pa(0);
 	flip.shown = 0;
 	flip.ready = false;

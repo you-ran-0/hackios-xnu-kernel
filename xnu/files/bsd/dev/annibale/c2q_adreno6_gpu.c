@@ -845,9 +845,51 @@ c2q_gpu_stop(void)
 		gic_v3_spi_mask(C2Q_KGSL_INTID);
 		thread_wakeup((event_t)&g_gpu_irqs);
 	}
-	if (g_c2q && g_c2q->gmu) {
-		g_wr(g_c2q->gmu, G_HFI_CTRL_INIT, 0u);
-		g_wr(g_c2q->gmu, G_CM3_SYSRESET, 1u);
+	if (g_c2q) {
+		/* Drop OOB_GPU_SET, halt GBIF, reset GMU CM3, and collapse GX/CX so warm oem stop restarts cleanly. */
+		if (g_c2q->kgsl && g_c2q->oob_held &&
+		    (!g_c2q->gpucc || (g_rd(g_c2q->gpucc, GPUCC_GX_GDSCR) & GDSC_PWR_ON) != 0u)) {
+			/* Match SM8250 core_bus_halt(): drain RBBM + GBIF before resetting GMU CM3. */
+			g_wr(g_c2q->kgsl, A6_RBBM_GBIF_HALT, 1u);
+			for (unsigned i = 0; i < 200u && (g_rd(g_c2q->kgsl, A6_REG(0x0017)) & 1u) == 0u; i++) {
+				c2q_a650_udelay(10);
+			}
+			g_wr(g_c2q->kgsl, A6_GBIF_HALT, 1u);
+			for (unsigned i = 0; i < 200u && (g_rd(g_c2q->kgsl, A6_REG(0x3c46)) & 1u) == 0u; i++) {
+				c2q_a650_udelay(10);
+			}
+			g_wr(g_c2q->kgsl, A6_GBIF_HALT, 2u);
+			for (unsigned i = 0; i < 200u && (g_rd(g_c2q->kgsl, A6_REG(0x3c46)) & 2u) == 0u; i++) {
+				c2q_a650_udelay(10);
+			}
+		}
+		if (g_c2q->gmu) {
+			g_wr(g_c2q->gmu, G_HOST2GMU_INTR_CLR, (1u << 30) | (1u << 16));
+			g_wr(g_c2q->gmu, G_HFI_CTRL_INIT, 0u);
+			g_wr(g_c2q->gmu, G_CM3_FW_INIT_RESULT, 0u);
+			g_wr(g_c2q->gmu, G_PWR_COL_CP_RESP, 0u);
+			g_wr(g_c2q->gmu, G_CM3_SYSRESET, 1u);
+			c2q_a650_udelay(100);
+			g_wr(g_c2q->gmu, G_AO_HOST_INTERRUPT_CLR, 0xffffffffu);
+			g_wr(g_c2q->gmu, G_GMU2HOST_INTR_CLR, 0xffffffffu);
+		}
+		if (g_c2q->gpucc) {
+			g_wr(g_c2q->gpucc, GPUCC_GX_GDSCR, g_rd(g_c2q->gpucc, GPUCC_GX_GDSCR) | GDSC_SW_COLLAPSE);
+			for (unsigned i = 0; i < 100u && (g_rd(g_c2q->gpucc, GPUCC_GX_GDSCR) & GDSC_PWR_ON) != 0u; i++) {
+				c2q_a650_udelay(100);
+			}
+			g_wr(g_c2q->gpucc, GPUCC_CX_GMU_CBCR, g_rd(g_c2q->gpucc, GPUCC_CX_GMU_CBCR) & ~1u);
+			c2q_a650_udelay(50);
+			g_wr(g_c2q->gpucc, GPUCC_CX_GDSCR, g_rd(g_c2q->gpucc, GPUCC_CX_GDSCR) | GDSC_SW_COLLAPSE);
+			for (unsigned i = 0; i < 100u && (g_rd(g_c2q->gpucc, GPUCC_CX_GDSCR) & GDSC_PWR_ON) != 0u; i++) {
+				c2q_a650_udelay(100);
+			}
+			c2q_gpu_say("c2q_adreno6: stop gx=%#x cx=%#x gmu_cbcr=%#x\n",
+			    g_rd(g_c2q->gpucc, GPUCC_GX_GDSCR), g_rd(g_c2q->gpucc, GPUCC_CX_GDSCR),
+			    g_rd(g_c2q->gpucc, GPUCC_CX_GMU_CBCR));
+		}
+		g_c2q->oob_held = false;
+		g_c2q->gmu_up = false;
 	}
 	__atomic_store_n(&g_gpu_on, false, __ATOMIC_RELEASE);
 }

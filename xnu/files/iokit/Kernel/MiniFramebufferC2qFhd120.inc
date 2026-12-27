@@ -25,6 +25,7 @@
  *        merge3d0, dsc0 (0x30..0x54), and intf1 (0x280..0x29c)
  *   2048 update matching wqhd60ns DSI0 stream/compression dimensions (1440/720/3088 -> 1080/540/2316)
  *        before re-enabling autorefresh and firing CTL_START
+ *   4096 diagnostic only: send timing-switch + PPS + readback probe without altering DSI0/DPU geometry
  *
  * Included by MiniFramebufferFlip.inc.
  */
@@ -50,6 +51,7 @@
 #define C2Q_DSI_REG_390         0x390u
 
 #define C2Q_DSI_CTRL_ON         0x5u
+#define C2Q_DSI_TRIG_BLK_FRAME  (1u << 12)
 #define C2Q_DSI_DMA_BUSY        0x2u
 #define C2Q_DSI_INT_DMA_DONE    0x1u
 #define C2Q_DSI_INT_ENABLES     0xa222aa02u
@@ -68,6 +70,34 @@
 #define C2Q_DMA_SCRATCH_OFF     0x00f00000u
 
 static bool gC2qFhd120Active;
+static struct {
+	bool saved;
+	vm_offset_t dsi;
+	uint32_t dsi_stream[4];
+	uint32_t dsi_comp[4];
+	uint32_t intf_294;
+	uint32_t ar;
+	uint32_t dsc[2][10];
+	uint32_t lm_out[2];
+	struct dpu_pipe_saved pipe[2];
+} gC2qWqhdSaved;
+
+static void
+c2q_fhd_clean_range(const void *va, uint32_t len)
+{
+#if defined(__arm64__) || defined(__aarch64__)
+	uintptr_t p = (uintptr_t)va & ~(uintptr_t)63u;
+	uintptr_t end = (uintptr_t)va + len;
+	__builtin_arm_dsb(0xf);
+	for (; p < end; p += 64u) {
+		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	}
+	__builtin_arm_dsb(0xf);
+#else
+	(void)va;
+	(void)len;
+#endif
+}
 
 static inline uint32_t
 c2q_dsi_rd(vm_offset_t dsi, uint32_t off)
@@ -160,11 +190,19 @@ c2q_dsi_send_pkt(vm_offset_t dsi, uint8_t dt, bool bta, const uint8_t *pay, uint
 	uint32_t reg390 = c2q_dsi_rd(dsi, C2Q_DSI_REG_390);
 	uint32_t saved_off = c2q_dsi_rd(dsi, C2Q_DSI_DMA_CMD_OFFSET);
 	uint32_t saved_len = c2q_dsi_rd(dsi, C2Q_DSI_DMA_CMD_LENGTH);
+	uint32_t saved_trig = c2q_dsi_rd(dsi, C2Q_DSI_TRIG_CTRL);
+	bool blk = (saved_trig & C2Q_DSI_TRIG_BLK_FRAME) == 0u;
 	uint32_t enables = c2q_dsi_rd(dsi, C2Q_DSI_INT_CTRL) & C2Q_DSI_INT_ENABLES;
 
+	if (blk) {
+		c2q_dsi_wr(dsi, C2Q_DSI_TRIG_CTRL, saved_trig | C2Q_DSI_TRIG_BLK_FRAME);
+	}
 	c2q_dsi_wr(dsi, C2Q_DSI_INT_CTRL, enables | C2Q_DSI_INT_DMA_DONE);
 	if (use_dma) {
 		if (flip.va[0] == NULL || flip.slot_bytes < C2Q_DMA_SCRATCH_OFF + 0x1000u) {
+			if (blk) {
+				c2q_dsi_wr(dsi, C2Q_DSI_TRIG_CTRL, saved_trig);
+			}
 			return "no DMA scratch space in slot A";
 		}
 		uint8_t *dst = flip.va[0] + C2Q_DMA_SCRATCH_OFF;
@@ -175,7 +213,7 @@ c2q_dsi_send_pkt(vm_offset_t dsi, uint8_t dt, bool bta, const uint8_t *pay, uint
 		for (uint32_t i = total; i < pad; i++) {
 			dst[i] = 0u;
 		}
-		__builtin_arm_dsb(0xf);
+		c2q_fhd_clean_range(dst, pad);
 		c2q_dsi_wr(dsi, C2Q_DSI_DMA_CTRL, (dma & ~C2Q_DSI_DMA_CLEAR) | C2Q_DSI_DMA_EMBEDDED);
 		c2q_dsi_wr(dsi, C2Q_DSI_DMA_CMD_OFFSET, (uint32_t)(flip.pa[0] + C2Q_DMA_SCRATCH_OFF));
 		c2q_dsi_wr(dsi, C2Q_DSI_DMA_CMD_LENGTH, total);
@@ -214,6 +252,9 @@ c2q_dsi_send_pkt(vm_offset_t dsi, uint8_t dt, bool bta, const uint8_t *pay, uint
 	}
 	c2q_dsi_wr(dsi, C2Q_DSI_DMA_CTRL, dma);
 	c2q_dsi_wr(dsi, C2Q_DSI_DMA_CMD_LENGTH, saved_len);
+	if (blk) {
+		c2q_dsi_wr(dsi, C2Q_DSI_TRIG_CTRL, saved_trig);
+	}
 	return ok ? NULL : "no DMA_DONE in 50 ms";
 }
 
@@ -365,6 +406,16 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar);
 		return false;
 	}
+	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: PPS (%s pa=%08x) sent ack=%08x fifo=%08x to=%08x sts=%08x\n",
+	    use_dma_long ? "DMA" : "TPG", (uint32_t)(flip.pa[0] + C2Q_DMA_SCRATCH_OFF),
+	    c2q_dsi_rd(dsi, C2Q_DSI_ACK_ERR_STATUS), c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS),
+	    c2q_dsi_rd(dsi, C2Q_DSI_TIMEOUT_STATUS), c2q_dsi_rd(dsi, C2Q_DSI_STATUS));
+	if ((gFhd120 & 4096u) != 0u) {
+		flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar);
+		(void)c2q_dsi_read_probe(dsi);
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: diag-only (bit 12), geometry untouched\n");
+		return true;
+	}
 	if (want_vrr120) {
 		bool skip_nop = (gFhd120 & 512u) != 0u;
 		for (unsigned i = 0; i < sizeof(vrr) / sizeof(vrr[0]) && why == NULL; i++) {
@@ -385,6 +436,25 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 
 	uint32_t pre_sts = c2q_dsi_rd(dsi, C2Q_DSI_STATUS);
 	uint32_t pre_fifo = c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS);
+	/* Snapshot exact wqhd60ns state so oem stop / quiesce can cleanly restore it. */
+	gC2qWqhdSaved.saved = true;
+	gC2qWqhdSaved.dsi = dsi;
+	gC2qWqhdSaved.ar = saved_ar;
+	gC2qWqhdSaved.intf_294 = flip_rd(i1 + 0x294u);
+	for (unsigned i = 0; i < 4u; i++) {
+		gC2qWqhdSaved.dsi_stream[i] = c2q_dsi_rd(dsi, 0x054u + i * 4u);
+		gC2qWqhdSaved.dsi_comp[i] = c2q_dsi_rd(dsi, 0x2a4u + i * 4u);
+	}
+	for (unsigned p = 0; p < 2u; p++) {
+		dpu_pipe_save(p, &gC2qWqhdSaved.pipe[p]);
+		gC2qWqhdSaved.lm_out[p] = flip_rd(FLIP_LM(p) + 4u);
+	}
+	for (unsigned d = 0; d < 2u; d++) {
+		uint32_t db = FLIP_MDP + 0x80000u + 0x400u * d;
+		for (unsigned r = 0; r < 10u; r++) {
+			gC2qWqhdSaved.dsc[d][r] = flip_rd(db + 0x08u + r * 4u);
+		}
+	}
 	if ((gFhd120 & 2048u) != 0u) {
 		static const uint32_t stream_offs[] = { 0x054u, 0x058u, 0x05cu, 0x060u };
 		static const uint32_t comp_offs[] = { 0x2a4u, 0x2a8u, 0x2acu, 0x2b0u };
@@ -504,6 +574,58 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		dpu_scale_init();
 	}
 	return true;
+}
+
+static void
+c2q_fhd120_restore_wqhd(void)
+{
+	static const uint8_t wq0[] = { 0xf0, 0x5a, 0x5a };
+	static const uint8_t wq1[] = { 0x2a, 0x00, 0x00, 0x05, 0x9f };
+	static const uint8_t wq2[] = { 0x2b, 0x00, 0x00, 0x0c, 0x7f };
+	static const uint8_t wq3[] = { 0xba, 0x01 };
+	static const uint8_t wq4[] = { 0xf0, 0xa5, 0xa5 };
+	static const struct { const uint8_t *p; uint32_t n; } wq[] = {
+		{ wq0, sizeof(wq0) }, { wq1, sizeof(wq1) }, { wq2, sizeof(wq2) },
+		{ wq3, sizeof(wq3) }, { wq4, sizeof(wq4) },
+	};
+
+	if (!gC2qFhd120Active || !gC2qWqhdSaved.saved || gC2qWqhdSaved.dsi == 0) {
+		return;
+	}
+	vm_offset_t dsi = gC2qWqhdSaved.dsi;
+	uint32_t i1 = FLIP_INTF(flip.intf ? flip.intf : 1u);
+	uint32_t ctl = FLIP_CTL(flip.ctl);
+	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, gC2qWqhdSaved.ar & ~FLIP_AUTOREFRESH_ENABLE);
+	IOSleep(10);
+	for (unsigned i = 0; i < sizeof(wq) / sizeof(wq[0]); i++) {
+		(void)c2q_dsi_send_pkt(dsi, 0x29u, false, wq[i].p, wq[i].n, false);
+	}
+	for (unsigned i = 0; i < 4u; i++) {
+		c2q_dsi_wr(dsi, 0x054u + i * 4u, gC2qWqhdSaved.dsi_stream[i]);
+		c2q_dsi_wr(dsi, 0x2a4u + i * 4u, gC2qWqhdSaved.dsi_comp[i]);
+	}
+	flip_wr(i1 + 0x294u, gC2qWqhdSaved.intf_294);
+	for (unsigned p = 0; p < 2u; p++) {
+		dpu_pipe_restore(p, &gC2qWqhdSaved.pipe[p]);
+		flip_wr(FLIP_LM(p) + 4u, gC2qWqhdSaved.lm_out[p]);
+	}
+	for (unsigned d = 0; d < 2u; d++) {
+		uint32_t db = FLIP_MDP + 0x80000u + 0x400u * d;
+		for (unsigned r = 0; r < 10u; r++) {
+			flip_wr(db + 0x08u + r * 4u, gC2qWqhdSaved.dsc[d][r]);
+		}
+	}
+	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX;
+	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
+	flip_wr(ctl + FLIP_CTL_FLUSH, flush_mask);
+	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, gC2qWqhdSaved.ar | FLIP_AUTOREFRESH_ENABLE);
+	flip_wr(ctl + FLIP_CTL_START, 1u);
+	for (unsigned i = 0; i < 50u && (flip_rd(ctl + FLIP_CTL_FLUSH) & flush_mask) != 0u; i++) {
+		IOSleep(1);
+	}
+	gC2qFhd120Active = false;
+	gC2qWqhdSaved.saved = false;
+	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: restored wqhd60ns geometry\n");
 }
 
 static void
