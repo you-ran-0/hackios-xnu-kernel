@@ -337,7 +337,10 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	uint32_t i1 = FLIP_INTF(flip.intf);
 	uint32_t saved_ar = flip_rd(i1 + FLIP_INTF_AUTOREFRESH);
 	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar & ~FLIP_AUTOREFRESH_ENABLE);
-	IOSleep(25);
+	for (unsigned i = 0; i < 30u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u; i++) {
+		IOSleep(1);
+	}
+	IOSleep(10);
 
 	uint8_t pps[128];
 	c2q_build_fhd_pps(pps);
@@ -358,7 +361,11 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		return false;
 	}
 	if (want_vrr120) {
+		bool skip_nop = (gFhd120 & 512u) != 0u;
 		for (unsigned i = 0; i < sizeof(vrr) / sizeof(vrr[0]) && why == NULL; i++) {
+			if (skip_nop && vrr[i].n == 1u && vrr[i].p[0] == 0u) {
+				continue;
+			}
 			bool dma_it = use_dma_long && vrr[i].n >= 16u;
 			why = c2q_dsi_send_pkt(dsi, 0x29u, false, vrr[i].p, vrr[i].n, dma_it);
 			if (why != NULL) {
@@ -371,7 +378,17 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		}
 	}
 
-	/* Program dual-pipe VIG0+VIG1 -> LM0+LM1 -> DSC0+DSC1 for native 1080x2316 (540+540x2316). */
+	/* Clear both 1080x2316 buffers before latching the new pipe geometry. */
+	if (flip.va[0] != NULL) {
+		bzero(flip.va[0], C2Q_FHD_BYTES);
+	}
+	if (flip.va[1] != NULL) {
+		bzero(flip.va[1], C2Q_FHD_BYTES);
+	}
+	__builtin_arm_dsb(0xf);
+
+	/* Program dual-pipe VIG0+VIG1 -> LM0+LM1 -> DSC0+DSC1 for native 1080x2316 (540+540x2316).
+	 * On SM8250 both VIG pipes use SRC0_ADDR=fb_pa (offset 0) and select halves via SRC_XY. */
 	uint32_t sz_half = (C2Q_FHD_H << 16) | C2Q_FHD_HALF_W;
 	for (unsigned p = 0; p < 2u; p++) {
 		uint32_t b = FLIP_MDP + flipPipe[p].base;
@@ -381,7 +398,7 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		flip_wr(b + FLIP_SSPP_OUT_SIZE, sz_half);
 		flip_wr(b + FLIP_SSPP_OUT_XY, xoff);
 		flip_wr(b + FLIP_SSPP_YSTRIDE0, C2Q_FHD_STRIDE);
-		flip_wr(b + FLIP_SSPP_SRC0_ADDR, (uint32_t)(flip.pa[0] + xoff * 4u));
+		flip_wr(b + FLIP_SSPP_SRC0_ADDR, (uint32_t)flip.pa[0]);
 		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_LR, 0u);
 		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_TB, 0u);
 		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C0_REQ, sz_half);
@@ -392,7 +409,7 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_TB, 0u);
 		flip_wr(b + FLIP_SSPP_SW_PIX_EXT_C3_REQ, sz_half);
 		flip_wr(b + FLIP_QSEED3_OFFSET + FLIP_QSEED3_OP_MODE, 0u);
-		flip.offset[p] = xoff * 4u;
+		flip.offset[p] = 0u;
 		uint32_t lm = FLIP_LM(p);
 		flip_wr(lm + 4u, sz_half);
 	}
@@ -410,28 +427,30 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		flip_wr(db + 0x2cu, 0x180010f0u);
 	}
 
-	uint32_t ctl = FLIP_CTL(flip.ctl);
-	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
-	flip_wr(ctl + FLIP_CTL_FLUSH, flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX);
-	flip_wr(ctl + FLIP_CTL_START, 1u);
-
-	if (flip.va[0] != NULL) {
-		bzero(flip.va[0], C2Q_FHD_BYTES);
-	}
-	if (flip.va[1] != NULL) {
-		bzero(flip.va[1], C2Q_FHD_BYTES);
-	}
 	flip.bytes = C2Q_FHD_BYTES;
 	flip.rows = C2Q_FHD_H;
 	dpuScale.capable = false;
 	dpuScale.active = false;
-	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar | FLIP_AUTOREFRESH_ENABLE | 1u);
 
+	uint32_t ctl = FLIP_CTL(flip.ctl);
+	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX;
+	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
+	flip_wr(ctl + FLIP_CTL_FLUSH, flush_mask);
+	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar | FLIP_AUTOREFRESH_ENABLE | 1u);
+	flip_wr(ctl + FLIP_CTL_START, 1u);
+
+	for (unsigned i = 0; i < 50u && (flip_rd(ctl + FLIP_CTL_FLUSH) & flush_mask) != 0u; i++) {
+		IOSleep(1);
+	}
 	uint32_t f0 = flip_rd(i1 + FLIP_INTF_FRAME_COUNT);
 	IOSleep(200);
 	uint32_t df = flip_rd(i1 + FLIP_INTF_FRAME_COUNT) - f0;
-	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: SWITCHED to 1080x2316 (vrr120=%u dma=%u) df=%u/200ms ar=%08x\n",
-	    want_vrr120, use_dma_long, df, flip_rd(i1 + FLIP_INTF_AUTOREFRESH));
+	IOLog("MiniIOMobileFramebuffer: c2q_fhd120: SWITCHED 1080x2316 (vrr120=%u dma=%u) df=%u/200ms ar=%08x "
+	    "flush=%08x dsi_sts=%08x ack=%08x fifo=%08x to=%08x\n",
+	    want_vrr120, use_dma_long, df, flip_rd(i1 + FLIP_INTF_AUTOREFRESH),
+	    flip_rd(ctl + FLIP_CTL_FLUSH), c2q_dsi_rd(dsi, C2Q_DSI_STATUS),
+	    c2q_dsi_rd(dsi, C2Q_DSI_ACK_ERR_STATUS), c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS),
+	    c2q_dsi_rd(dsi, C2Q_DSI_TIMEOUT_STATUS));
 	gC2qFhd120Active = true;
 	return true;
 }
