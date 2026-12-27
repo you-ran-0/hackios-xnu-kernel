@@ -22,7 +22,7 @@
 
 extern void IOSleep(unsigned int milliseconds);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern pmap_paddr_t kvtophys(vm_offset_t va);
+extern uint64_t kvtophys(vm_offset_t va);
 
 #define C2Q_W_TLMM_SOUTH        0x0f500000UL
 #define C2Q_W_TLMM_NORTH        0x0f900000UL
