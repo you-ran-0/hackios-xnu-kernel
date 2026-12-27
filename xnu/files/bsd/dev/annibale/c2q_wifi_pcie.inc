@@ -73,6 +73,7 @@ c2q_w_mark(const char *tag)
 #define C2Q_PCIE0_IATU_PHYS     0x60001000UL
 #define C2Q_PCIE0_CONF_PHYS     0x60100000UL
 #define C2Q_PCIE0_BAR_PHYS      0x60300000UL
+#define C2Q_PCIE0_BAR2_PHYS     0x60400000UL
 #define C2Q_PCIE0_BAR_WINDOW    0x03d00000UL
 
 #define C2Q_PARF_SYS_CTRL       0x000u
@@ -157,13 +158,15 @@ static const uint16_t c2q_pcie_phy_seq[99][2] = {
 static struct {
 	vm_offset_t west, south, north;
 	vm_offset_t gcc52, gcc6b, gcc6c, gcc6f, gcc8c, gcc8d, gcc90;
-	vm_offset_t parf, phy, dbi, iatu, conf, smmu;
+	vm_offset_t parf, phy, dbi, iatu, conf, smmu, bar0, bar2;
 	bool link_up;
 	uint32_t dev_id;
-	uint64_t bar0_size;
+	uint64_t bar0_size, bar2_size;
 	uint32_t smmu_match, smmu_ctx;
 	bool smmu_on;
 	vm_offset_t pt_va;
+	vm_offset_t l3_vas[128];
+	uint64_t dma_next_iova;
 } g_c2q_wifi;
 
 static inline uint32_t
@@ -473,9 +476,31 @@ c2q_w_pcie_bringup(void)
 			c2q_w_wr(g_c2q_wifi.conf + 0x14u, 0u);
 		}
 	}
-	printf("c2q_wifi: ENUM %04x:%04x BAR0(%s)=%#lx size=%llu KB\n",
+	uint32_t bar2 = c2q_w_rd(g_c2q_wifi.conf + 0x18u);
+	bool wide2 = (bar2 & 0x6u) == 0x4u;
+	c2q_w_wr(g_c2q_wifi.conf + 0x18u, 0xffffffffu);
+	uint32_t mask2 = c2q_w_rd(g_c2q_wifi.conf + 0x18u) & ~0xfu;
+	g_c2q_wifi.bar2_size = mask2 ? ((uint64_t)(~mask2) + 1u) : 0u;
+	if (g_c2q_wifi.bar2_size != 0u && g_c2q_wifi.bar2_size <= 0x00800000u) {
+		c2q_w_wr(g_c2q_wifi.conf + 0x18u, (uint32_t)C2Q_PCIE0_BAR2_PHYS | (bar2 & 0xfu));
+		if (wide2) {
+			c2q_w_wr(g_c2q_wifi.conf + 0x1cu, 0u);
+		}
+	}
+	/* Enable endpoint Memory Space + Bus Master (conf+0x04 |= 0x6) so BAR0/BAR2/DMA/MSI respond. */
+	c2q_w_set(g_c2q_wifi.conf + 0x04u, 0u, 0x6u);
+	if (g_c2q_wifi.bar0_size != 0u) {
+		g_c2q_wifi.bar0 = ml_io_map(C2Q_PCIE0_BAR_PHYS, (vm_size_t)g_c2q_wifi.bar0_size);
+	}
+	if (g_c2q_wifi.bar2_size != 0u) {
+		g_c2q_wifi.bar2 = ml_io_map(C2Q_PCIE0_BAR2_PHYS, (vm_size_t)g_c2q_wifi.bar2_size);
+	}
+	printf("c2q_wifi: ENUM %04x:%04x BAR0(%s)=%#lx size=%llu KB BAR2(%s)=%#lx size=%llu KB cmd=%#x\n",
 	    ids & 0xffffu, ids >> 16, wide ? "64b" : "32b",
-	    C2Q_PCIE0_BAR_PHYS, (unsigned long long)(g_c2q_wifi.bar0_size >> 10));
+	    C2Q_PCIE0_BAR_PHYS, (unsigned long long)(g_c2q_wifi.bar0_size >> 10),
+	    wide2 ? "64b" : "32b",
+	    C2Q_PCIE0_BAR2_PHYS, (unsigned long long)(g_c2q_wifi.bar2_size >> 10),
+	    c2q_w_rd(g_c2q_wifi.conf + 0x04u) & 0xffffu);
 	return true;
 }
 
@@ -572,11 +597,82 @@ c2q_w_smmu_probe(void)
 	uint32_t got_s2cr = c2q_w_rd(g_c2q_wifi.smmu + C2Q_SMMU_S2CR(free_m));
 	g_c2q_wifi.smmu_match = free_m;
 	g_c2q_wifi.smmu_ctx = free_c;
+	g_c2q_wifi.dma_next_iova = C2Q_WIFI_IOVA_BASE + 0x00200000ULL;
 	g_c2q_wifi.smmu_on = (got_smr == want_smr && (got_s2cr & 0x300ffu) == free_c);
-	printf("c2q_wifi: SMMU SID=%#x mask=0 -> match=%u ctx=%u smr=%#x s2cr=%#x sgfsr=%#x msi=%#llx(spi=%u+) %s\n",
+	printf("c2q_wifi: SMMU SID=%#x mask=0 -> match=%u ctx=%u smr=%#x s2cr=%#x sgfsr=%#x msi_iova=%#llx(spi=%u+) %s\n",
 	    C2Q_EP_SID, free_m, free_c, got_smr, got_s2cr,
 	    c2q_w_rd(g_c2q_wifi.smmu + C2Q_SMMU_SGFSR),
-	    (unsigned long long)C2Q_WIFI_MSI_ADDR, C2Q_WIFI_MSI_FIRST_SPI,
+	    (unsigned long long)(C2Q_WIFI_IOVA_BASE + 0x40ULL), C2Q_WIFI_MSI_FIRST_SPI,
 	    g_c2q_wifi.smmu_on ? "OK" : "REJECTED");
 	return g_c2q_wifi.smmu_on;
+}
+
+/* Allocate page-aligned coherent DMA RAM mapped WB/SH=3 in the endpoint SMMU CB (IOVA 0xa0200000+). */
+__attribute__((unused)) static bool
+c2q_w_dma_alloc(size_t size, vm_offset_t *va_out, uint64_t *iova_out)
+{
+	if (!g_c2q_wifi.smmu_on || !g_c2q_wifi.pt_va || size == 0u) {
+		return false;
+	}
+	size_t bytes = round_page(size);
+	uint64_t iova = g_c2q_wifi.dma_next_iova;
+	if (((iova & 0x1fffffu) + bytes) > 0x200000u) {
+		iova = (iova + 0x1fffffu) & ~0x1fffffu;
+	}
+	if (iova + bytes > C2Q_WIFI_IOVA_BASE + 0x10000000ULL) {
+		return false;
+	}
+	vm_offset_t va = 0u, l3_va = 0u;
+	if (kmem_alloc(kernel_map, &va, bytes, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		return false;
+	}
+	uint64_t *l2 = (uint64_t *)(g_c2q_wifi.pt_va + 0x1000u);
+	uint32_t l2_idx = (uint32_t)((iova >> 21) & 0x1ffu);
+	uint32_t l3_slot = (uint32_t)((iova - C2Q_WIFI_IOVA_BASE) >> 21);
+	if (l3_slot >= 128u) {
+		kmem_free(kernel_map, va, bytes);
+		return false;
+	}
+	if (l2[l2_idx] == 0u) {
+		if (kmem_alloc(kernel_map, &l3_va, 4096u, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
+		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			kmem_free(kernel_map, va, bytes);
+			return false;
+		}
+		g_c2q_wifi.l3_vas[l3_slot] = l3_va;
+		l2[l2_idx] = kvtophys(l3_va) | 3ULL;
+		for (vm_offset_t p = (vm_offset_t)l2; p < (vm_offset_t)l2 + 4096u; p += 64u) {
+			__asm__ volatile ("dc civac, %0" :: "r"(p) : "memory");
+		}
+	} else {
+		l3_va = g_c2q_wifi.l3_vas[l3_slot];
+		if (!l3_va) {
+			kmem_free(kernel_map, va, bytes);
+			return false;
+		}
+	}
+	uint64_t *l3 = (uint64_t *)l3_va;
+	uint64_t attr = 3ULL | (1ULL << 2) | (1ULL << 6) | (3ULL << 8) |
+	    (1ULL << 10) | (1ULL << 11) | (1ULL << 53) | (1ULL << 54);
+	for (size_t off = 0u; off < bytes; off += 4096u) {
+		uint32_t l3_idx = (uint32_t)(((iova + off) >> 12) & 0x1ffu);
+		l3[l3_idx] = (kvtophys(va + off) & ~0xfffULL) | attr;
+	}
+	for (vm_offset_t p = l3_va; p < l3_va + 4096u; p += 64u) {
+		__asm__ volatile ("dc civac, %0" :: "r"(p) : "memory");
+	}
+	__builtin_arm_dsb(0xf);
+	vm_offset_t cb = g_c2q_wifi.smmu + (2u << ((c2q_w_rd(g_c2q_wifi.smmu + C2Q_SMMU_IDR1) >> 28) & 7u)) *
+	    ((c2q_w_rd(g_c2q_wifi.smmu + C2Q_SMMU_IDR1) >> 31) ? 0x10000u : 0x1000u) +
+	    g_c2q_wifi.smmu_ctx * ((c2q_w_rd(g_c2q_wifi.smmu + C2Q_SMMU_IDR1) >> 31) ? 0x10000u : 0x1000u);
+	c2q_w_wr(cb + C2Q_SMMU_CB_TLBIASID, g_c2q_wifi.smmu_ctx);
+	c2q_w_wr(cb + C2Q_SMMU_CB_TLBSYNC, 1u);
+	for (unsigned i = 0u; i < 100u && (c2q_w_rd(cb + C2Q_SMMU_CB_TLBSTATUS) & 1u) != 0u; i++) {
+		IOSleep(1);
+	}
+	g_c2q_wifi.dma_next_iova = iova + bytes;
+	*va_out = va;
+	*iova_out = iova;
+	return true;
 }

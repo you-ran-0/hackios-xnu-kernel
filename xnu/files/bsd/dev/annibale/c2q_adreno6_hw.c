@@ -704,7 +704,17 @@ c2q_a650_stage4_gmu(struct c2q_a650_ctx *c)
 	g_wr(c->gmu, G_RSCC_CONTROL_REQ, 0u);
 	c2q_gpu_say("c2q_adreno6: s4 RSCC awake (status0=%#x)\n", g_rd(c->rscc, RSCC_RSC_STATUS0_DRV0));
 
-	/* 3. Load GMU firmware blocks into ITCM, DTCM, or icache DDR region */
+	/* 3. Quiesce any live CM3/HFI state left by a warm reboot before loading ITCM/DTCM */
+	g_wr(c->gmu, G_HOST2GMU_INTR_CLR, 0xffffffffu);
+	g_wr(c->gmu, G_GMU2HOST_INTR_CLR, 0xffffffffu);
+	g_wr(c->gmu, G_AO_HOST_INTERRUPT_CLR, 0xffffffffu);
+	g_wr(c->gmu, G_HFI_CTRL_INIT, 0u);
+	g_wr(c->gmu, G_CM3_FW_INIT_RESULT, 0u);
+	g_wr(c->gmu, G_PWR_COL_CP_RESP, 0u);
+	g_wr(c->gmu, G_CM3_SYSRESET, 1u);
+	c2q_a650_udelay(100);
+
+	/* Load GMU firmware blocks into ITCM, DTCM, or icache DDR region */
 	const uint8_t *end = fw + fw_size;
 	const uint8_t *cur = fw;
 	uint32_t loaded_itcm = 0, loaded_dtcm = 0, loaded_ddr = 0;

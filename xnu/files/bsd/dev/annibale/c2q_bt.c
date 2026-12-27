@@ -70,7 +70,7 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	c2q_bt_gpio_cfg(g_c2q_bt.south, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, false);
 	IOSleep(50);
 	c2q_bt_gpio_cfg(g_c2q_bt.south, C2Q_BT_RST_GPIO,  0u, 0u, 2u, true, true);
-	IOSleep(150);
+	IOSleep(250);
 	if (step_cap < 6u) {
 		printf("c2q_bt: stopped at step_cap=%u after GPIO reset\n", step_cap);
 		thread_terminate(current_thread());
@@ -93,7 +93,16 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 	static const uint8_t cmd_bda[3] = { 0x09u, 0x10u, 0x00u };
 	uint8_t ev[32];
 	uint32_t ev_len = 0u;
-	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+	bool rst_ok = false;
+	for (unsigned attempt = 0u; attempt < 5u; attempt++) {
+		if (c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 600u)) {
+			rst_ok = true;
+			break;
+		}
+		IOSleep(100);
+	}
+	if (!rst_ok) {
+		c2q_bt_hci_diag("HCI_Reset");
 		printf("c2q_bt: HCI_Reset did not answer at 115200 (cts=%u)\n", cts);
 		if (enable >= 3u) {
 			annibale_bt_ios_ended();
@@ -110,29 +119,12 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 		thread_terminate(current_thread());
 		return;
 	}
-	char fw_sel[32] = "semco";
-	(void)PE_parse_boot_arg_str("c2q_bt_fw", fw_sel, sizeof(fw_sel));
-	const char *fw_file = "bcm4375B1_semco.hcd";
-	if (strcmp(fw_sel, "murata") == 0) {
-		fw_file = "bcm4375B1_murata.hcd";
-	} else if (strcmp(fw_sel, "semco_sem") == 0) {
-		fw_file = "bcm4375B1_semco_sem.hcd";
-	}
-	if (!c2q_bt_load_hcd(fw_file)) {
-		annibale_bt_ios_ended();
-		thread_terminate(current_thread());
-		return;
-	}
-	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
-		printf("c2q_bt: post-patch HCI_Reset failed\n");
-		annibale_bt_ios_ended();
-		thread_terminate(current_thread());
-		return;
-	}
-	uint32_t want_baud = 115200u;
+	uint32_t want_baud = 3000000u;
 	(void)PE_parse_boot_argn("c2q_bt_baud", &want_baud, sizeof(want_baud));
+	if (want_baud != 115200u && want_baud != 3000000u) {
+		want_baud = 115200u;
+	}
 	if (want_baud == 3000000u) {
-		/* Broadcom Update_UART_Baud_Rate (0xfc18): 0, 0, little-endian 32-bit baud. */
 		uint8_t cmd_baud[9] = { 0x18u, 0xfcu, 0x06u, 0x00u, 0x00u,
 			(uint8_t)(want_baud), (uint8_t)(want_baud >> 8),
 			(uint8_t)(want_baud >> 16), (uint8_t)(want_baud >> 24) };
@@ -141,7 +133,54 @@ c2q_bt_worker(void *arg, wait_result_t wr __unused)
 			IOSleep(5);
 			bool ok = c2q_bt_set_baud(want_baud);
 			c2q_bt_flow_control(true);
-			printf("c2q_bt: switched UART to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+			IOSleep(5);
+			printf("c2q_bt: pre-HCD switch to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+		}
+	}
+	char fw_sel[32] = "semco";
+	(void)PE_parse_boot_arg_str("c2q_bt_fw", fw_sel, sizeof(fw_sel));
+	const char *fw_file = "bcm4375B1_semco.hcd";
+	if (strcmp(fw_sel, "murata") == 0) {
+		fw_file = "bcm4375B1_murata.hcd";
+	} else if (strcmp(fw_sel, "semco_sem") == 0) {
+		fw_file = "bcm4375B1_semco_sem.hcd";
+	}
+	uint64_t hcd_t0 = mach_absolute_time(), hcd_ns = 0;
+	if (!c2q_bt_load_hcd(fw_file)) {
+		c2q_bt_hci_diag("HCD");
+		annibale_bt_ios_ended();
+		thread_terminate(current_thread());
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - hcd_t0, &hcd_ns);
+	printf("c2q_bt: HCD elapsed %llu ms at %u baud\n",
+	    (unsigned long long)(hcd_ns / 1000000ULL), c2q_bt_get_baud());
+	if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+		/* Some BCM4375 builds revert UART baud to 115200 after Launch_RAM; re-sync cleanly. */
+		if (c2q_bt_get_baud() != 115200u) {
+			c2q_bt_flow_control(false);
+			(void)c2q_bt_set_baud(115200u);
+			c2q_bt_flow_control(true);
+			IOSleep(5);
+		}
+		if (!c2q_bt_hci_cmd(cmd_reset, sizeof(cmd_reset), ev, sizeof(ev), &ev_len, 1000u)) {
+			c2q_bt_hci_diag("post-HCD HCI_Reset");
+			printf("c2q_bt: post-patch HCI_Reset failed\n");
+			annibale_bt_ios_ended();
+			thread_terminate(current_thread());
+			return;
+		}
+		if (want_baud == 3000000u) {
+			uint8_t cmd_baud[9] = { 0x18u, 0xfcu, 0x06u, 0x00u, 0x00u,
+				(uint8_t)(want_baud), (uint8_t)(want_baud >> 8),
+				(uint8_t)(want_baud >> 16), (uint8_t)(want_baud >> 24) };
+			if (c2q_bt_hci_cmd(cmd_baud, sizeof(cmd_baud), ev, sizeof(ev), &ev_len, 500u)) {
+				c2q_bt_flow_control(false);
+				IOSleep(5);
+				bool ok = c2q_bt_set_baud(want_baud);
+				c2q_bt_flow_control(true);
+				printf("c2q_bt: post-HCD switch to %u baud: %s\n", want_baud, ok ? "OK" : "FAIL");
+			}
 		}
 	}
 	uint8_t bd_addr[6] = { 0 };

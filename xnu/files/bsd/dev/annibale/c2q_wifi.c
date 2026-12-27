@@ -16,6 +16,7 @@
 #include <sys/systm.h>
 
 #include "c2q_wifi_pcie.inc"
+#include "c2q_wifi_bcmdhd.inc"
 
 extern kern_return_t thread_terminate(thread_t thread);
 
@@ -25,7 +26,9 @@ c2q_wifi_worker(void *arg, wait_result_t wr __unused)
 	uint32_t enable = (uint32_t)(uintptr_t)arg;
 
 	if (c2q_w_pcie_bringup() && enable >= 3u) {
-		(void)c2q_w_smmu_probe();
+		if (c2q_w_smmu_probe() && enable >= 4u) {
+			(void)c2q_w_bcmdhd_phase2a();
+		}
 	}
 	thread_terminate(current_thread());
 }

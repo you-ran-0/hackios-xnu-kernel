@@ -893,3 +893,42 @@ c2q_gpu_stop(void)
 	}
 	__atomic_store_n(&g_gpu_on, false, __ATOMIC_RELEASE);
 }
+
+void
+c2q_adreno6_return_quiesce(void)
+{
+	struct c2q_a650_ctx *c = g_c2q;
+
+	if (c == NULL) {
+		return;
+	}
+	c2q_gpu_stop();
+	if (c->smmu != 0 && c->smmu_page != 0 && c->smmu_pages != 0) {
+		for (uint32_t m = 0; m < c->smmu_matches && m < 8u; m++) {
+			uint32_t smr = g_rd(c->smmu, C2Q_SMMU_SMR(m));
+			if ((smr & C2Q_SMR_VALID) != 0u) {
+				uint32_t s2cr = g_rd(c->smmu, C2Q_SMMU_S2CR(m));
+				uint32_t cb = s2cr & 0xffu;
+				if (cb == C2Q_GPU_CTX || cb == C2Q_GMU_CTX) {
+					g_wr(c->smmu, C2Q_SMMU_S2CR(m), C2Q_S2CR_FAULT);
+					g_wr(c->smmu, C2Q_SMMU_SMR(m), 0u);
+				}
+			}
+		}
+		static const uint32_t cbs[2] = { C2Q_GPU_CTX, C2Q_GMU_CTX };
+		for (unsigned i = 0; i < 2u; i++) {
+			if (cbs[i] < c->smmu_ctxs) {
+				uint32_t base = (c->smmu_pages + cbs[i]) * c->smmu_page;
+				if (base + c->smmu_page <= C2Q_SMMU_SIZE) {
+					g_wr(c->smmu, base + C2Q_SMMU_CB_SCTLR, 0u);
+					g_wr(c->smmu, base + C2Q_SMMU_CB_FSR, C2Q_FSR_ALL);
+				}
+			}
+		}
+		g_wr(c->smmu, C2Q_SMMU_TLBIALLNSNH, 0u);
+		g_wr(c->smmu, C2Q_SMMU_TLBGSYNC, 0u);
+		for (unsigned i = 0; i < 200u && (g_rd(c->smmu, C2Q_SMMU_TLBGSTATUS) & 1u) != 0u; i++) {
+			c2q_a650_udelay(10);
+		}
+	}
+}

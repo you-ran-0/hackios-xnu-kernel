@@ -64,7 +64,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define C2Q_TICK_MS             50u
 #define C2Q_DOWN_MS             150u
 #define C2Q_BOOST_MS            500u
-#define C2Q_BOOT_BOOST_MS       45000u
+#define C2Q_BOOT_BOOST_MS       15000u
 #define C2Q_BUSY_TARGET         800u
 #define C2Q_REPORT_MS           30000u
 
@@ -285,14 +285,14 @@ c2q_epss_probe_domain(uint32_t d, uint32_t cap_mhz)
 	if (eff_cap_mhz != 0u) {
 		pd->ceiling = 0u;
 		for (uint32_t i = 0; i < pd->count; i++) {
-			if (pd->khz[i] <= eff_cap_mhz * 1000u) {
+			if (pd->khz[i] / 1000u <= eff_cap_mhz) {
 				pd->ceiling = i;
 			}
 		}
 	}
 	pd->boost = 0u;
 	for (uint32_t i = 0; i <= pd->ceiling; i++) {
-		if (pd->khz[i] <= c2q_dom_cfg[d].boost_mhz * 1000u) {
+		if (pd->khz[i] / 1000u <= c2q_dom_cfg[d].boost_mhz) {
 			pd->boost = i;
 		}
 	}
@@ -592,7 +592,7 @@ c2q_cpufreq_init(void)
 			int32_t t = C2Q_NO_READING;
 			if (c2q_dom[d].ours && c2q_dom[d].known &&
 			    c2q_tsens_range_max(0u, c2q_dom_cfg[d].tsens_first, c2q_dom_cfg[d].tsens_last, &t) &&
-			    t < C2Q_HOT_TENTHS) {
+			    t < c2q_hot_tenths) {
 				c2q_epss_set(d, c2q_dom[d].ceiling);
 			}
 		}

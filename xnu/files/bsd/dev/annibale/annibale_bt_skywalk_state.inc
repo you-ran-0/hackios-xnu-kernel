@@ -351,14 +351,14 @@ bt_kctl_setopt_impl(int opt, void *data, size_t len)
 		}
 		memcpy(&termios, data, sizeof(termios));
 		if (termios.cflag != BT_TERMIOS_CFLAGS || termios.ispeed != termios.ospeed ||
-		    (termios.ospeed != annibale_bt_uart_get_baud() && termios.ospeed != BT_TERMIOS_COMPAT_BAUD)) {
+		    (termios.ospeed != btu_get_baud() && termios.ospeed != BT_TERMIOS_COMPAT_BAUD)) {
 			bt_say("bt: refused termios cflag %#llx speed %llu/%llu, hardware %u\n",
 			    (unsigned long long)termios.cflag, (unsigned long long)termios.ispeed,
-			    (unsigned long long)termios.ospeed, annibale_bt_uart_get_baud());
+			    (unsigned long long)termios.ospeed, btu_get_baud());
 			return EINVAL;
 		}
 		bt_say("bt: bluetoothd requests termios at %llu baud; hardware remains %u\n",
-		    (unsigned long long)termios.ospeed, annibale_bt_uart_get_baud());
+		    (unsigned long long)termios.ospeed, btu_get_baud());
 		return 0;
 	}
 	return ENOPROTOOPT;
@@ -395,7 +395,7 @@ bt_kctl_getopt_impl(int opt, void *data, size_t *len)
 	}
 	if ((uint32_t)opt == BT_TERMIOS_GET) {
 		struct bt_termios64 termios;
-		uint32_t baud = annibale_bt_uart_get_baud();
+		uint32_t baud = btu_get_baud();
 
 		if (*len < sizeof(termios)) {
 			return EINVAL;

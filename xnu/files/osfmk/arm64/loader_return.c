@@ -55,6 +55,7 @@ void loader_return(void);
 void hv_wdt_pet_NOW(void);
 extern void adreno8_quiesce(void);
 extern void adreno8_return_quiesce(void);
+extern void c2q_adreno6_return_quiesce(void);
 extern void annibale_wifi_stop(void);
 extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
@@ -827,6 +828,7 @@ loader_return(void)
 	}
 
 	adreno8_return_quiesce();       /* the GMU back in reset and its translation off without parking */
+	c2q_adreno6_return_quiesce();   /* SM8250 A650 GMU/GX/CX reset and SMMU CB0/CB2 disabled */
 	/*
 	 * The camera and iris return paths reclaim the shared apps SMMU with lockless MMIO, assuming
 	 * the other CPUs stopped. psci_smp_stop_others() leaves a core running on stop-timeout, so

@@ -134,6 +134,7 @@ static struct {
 	uint8_t rx_buf[C2Q_BT_RX_BUF_CAP];
 	bool irq_attached;
 	bool ready;
+	bool last_tx_ok;
 } g_c2q_bt;
 
 static inline uint32_t
@@ -334,13 +335,17 @@ c2q_bt_write(const uint8_t *data, uint32_t length)
 		}
 		c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_TX_FIFO, data[i]);
 	}
-	for (unsigned t = 0; t < 300u; t++) {
+	for (unsigned t = 0; t < 340u; t++) {
 		(void)c2q_bt_poll();
 		if ((c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_M_IRQ_STATUS) & C2Q_M_CMD_DONE) != 0u) {
 			c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_M_IRQ_CLEAR, C2Q_M_CMD_DONE);
 			return true;
 		}
-		IOSleep(1);
+		if (t < 40u) {
+			delay_for_interval(50, NSEC_PER_USEC);
+		} else {
+			IOSleep(1);
+		}
 	}
 	c2q_bt_wr(g_c2q_bt.se, C2Q_GENI_M_CMD_CTRL, 4u);
 	IOSleep(10);
@@ -451,10 +456,12 @@ c2q_bt_hci_cmd(const uint8_t *cmd, uint32_t cmd_len, uint8_t *ev_out, uint32_t e
 	memcpy(pkt + 1, cmd, cmd_len);
 	g_c2q_bt.rx_head = 0u;
 	g_c2q_bt.rx_len = 0u;
-	if (!c2q_bt_write(pkt, cmd_len + 1u)) {
+	g_c2q_bt.last_tx_ok = c2q_bt_write(pkt, cmd_len + 1u);
+	if (!g_c2q_bt.last_tx_ok) {
 		return false;
 	}
-	for (uint32_t ms = 0u; ms < timeout_ms; ms++) {
+	uint32_t polls = timeout_ms + 40u;
+	for (uint32_t p = 0u; p < polls; p++) {
 		(void)c2q_bt_poll();
 		uint32_t have = 0u;
 		const uint8_t *rx = c2q_bt_rx(&have);
@@ -479,9 +486,35 @@ c2q_bt_hci_cmd(const uint8_t *cmd, uint32_t cmd_len, uint8_t *ev_out, uint32_t e
 				}
 			}
 		}
-		IOSleep(1);
+		if (p < 40u) {
+			delay_for_interval(50, NSEC_PER_USEC);
+		} else {
+			IOSleep(1);
+		}
 	}
 	return false;
+}
+
+static void
+c2q_bt_hci_diag(const char *tag)
+{
+	uint32_t have = 0u;
+	const uint8_t *rx = c2q_bt_rx(&have);
+	char hex[40];
+	unsigned pos = 0u;
+	for (uint32_t i = 0u; i < have && i < 12u && pos + 3u < sizeof(hex); i++) {
+		int n = snprintf(hex + pos, sizeof(hex) - pos, "%02x ", rx[i]);
+		if (n > 0) {
+			pos += (unsigned)n;
+		}
+	}
+	hex[pos] = '\0';
+	printf("c2q_bt: %s fail tx_ok=%u rx_len=%u [%s] m_irq=%#x s_irq=%#x ios=%#x hwake142=%#x\n",
+	    tag, g_c2q_bt.last_tx_ok ? 1u : 0u, have, hex,
+	    c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_M_IRQ_STATUS),
+	    c2q_bt_rd(g_c2q_bt.se, C2Q_GENI_S_IRQ_STATUS),
+	    c2q_bt_rd(g_c2q_bt.se, 0x908u),
+	    c2q_bt_rd(g_c2q_bt.west, 0x1000u * C2Q_BT_HOST_WAKE_GPIO));
 }
 
 static bool
