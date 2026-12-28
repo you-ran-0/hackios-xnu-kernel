@@ -390,7 +390,7 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 			dst[4u + i] = pay[i];
 		}
 		for (uint32_t i = total; i < pad; i++) {
-			dst[i] = 0u;
+			dst[i] = 0xffu;
 		}
 		__builtin_arm_dsb(0xf);
 		for (uint32_t off = 0; off < pad; off += 64u) {
@@ -412,7 +412,7 @@ dcs_send_bytes(uint8_t dt, const uint8_t *pay, uint32_t len)
 		dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
 		dcs_wr(DSI_DMA_CTRL, (dma & ~DSI_DMA_CLEAR) | DSI_DMA_EMBEDDED);
 		dcs_wr(DSI_DMA_CMD_OFFSET, (uint32_t)c2q_wake_scratch_pa);
-		dcs_wr(DSI_DMA_CMD_LENGTH, total);
+		dcs_wr(DSI_DMA_CMD_LENGTH, pad);
 		dcs_wr(DSI_DMA_SW_TRIGGER, 1u);
 		for (polls = 0; !(dcs_rd(DSI_INT_CTRL) & DSI_INT_DMA_DONE); polls++) {
 			if (polls >= DCS_DONE_SPINS + DCS_DONE_MS) {
@@ -510,6 +510,25 @@ static const struct c2q_dcs_cmd c2q_fhd120hs_on[] = {
 	{ 0x29u,   0u,  2u, 197u }, { 0x29u,   0u,  2u, 199u }, { 0x29u,   0u,  3u, 201u }, { 0x29u,   0u,  3u, 204u },
 };
 
+/* Disable S6E3HAC hardware Self-Mask (0x7a punch-hole/corner overlay from dtbo.img). */
+static void
+dcs_c2q_disable_self_mask(void)
+{
+	static const uint8_t p_f0_un[] = { 0xf0, 0x5a, 0x5a };
+	static const uint8_t p_7a_off[] = { 0x7a, 0x00 };
+	static const uint8_t p_f0_lk[] = { 0xf0, 0xa5, 0xa5 };
+	const char *why = dcs_send_bytes(0x29u, p_f0_un, sizeof(p_f0_un));
+
+	if (why == NULL) {
+		why = dcs_send_bytes(0x29u, p_7a_off, sizeof(p_7a_off));
+	}
+	if (why == NULL) {
+		why = dcs_send_bytes(0x29u, p_f0_lk, sizeof(p_f0_lk));
+	}
+	IOLog("MiniIOMobileFramebuffer: dcs: c2q self-mask off %s (ack=%#x to=%#x)\n",
+	    why != NULL ? why : "OK", dcs_rd(DSI_ACK_ERR_STATUS), dcs_rd(DSI_TIMEOUT_STATUS));
+}
+
 /* Note20U S6E3HAC real OLED off/sleep-in (0x28 + 0x10) and full wake/display-on replay from dtbo.img entry[7]. */
 static bool
 dcs_c2q_set_sleep(bool sleep_in)
@@ -605,6 +624,9 @@ dcs_c2q_set_sleep(bool sleep_in)
 		}
 		if (why == NULL) {
 			why = dcs_send_bytes(0x29u, p_9f_lk, sizeof(p_9f_lk));
+		}
+		if (why == NULL) {
+			dcs_c2q_disable_self_mask();
 		}
 		if (intf_base != 0u && c2q_sleep_saved_ar != 0u) {
 			flip_wr(intf_base + FLIP_INTF_AUTOREFRESH, c2q_sleep_saved_ar);
@@ -763,6 +785,9 @@ dcs_test(void)
 		return;
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: the panel's brightness at the start %#x\n", boot);
+	if (annibale_platform_is_c2q() && dcs.state != DCS_FAILED) {
+		dcs_c2q_disable_self_mask();
+	}
 	if (gDcs == 3) {
 		if (dcs_write_checked(DCS_TEST_LEVEL) && boot == DCS_TEST_LEVEL && dcs_write_checked(DCS_TEST_OTHER)) {
 			(void) dcs_write_checked(DCS_TEST_LEVEL);

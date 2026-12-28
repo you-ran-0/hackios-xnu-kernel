@@ -308,6 +308,31 @@ c2q_b_nvram_strip(const uint8_t *raw, uint32_t raw_len, uint8_t *out, uint32_t o
 	return o;
 }
 
+static uint32_t
+c2q_b_tcm_ramsize(const struct c2q_brcm_core *arm)
+{
+	uint32_t corecap = c2q_b_win_rd(arm->base + 0x04u);
+	uint32_t nab = corecap & 0x0fu;
+	uint32_t nbb = (corecap >> 4) & 0x0fu;
+	uint32_t totb = nab + nbb;
+	uint32_t memsize = 0u;
+
+	for (uint32_t idx = 0u; idx < totb; idx++) {
+		c2q_b_win_wr(arm->base + 0x40u, idx);
+		uint32_t bxinfo = c2q_b_win_rd(arm->base + 0x44u);
+		uint32_t pda = c2q_b_win_rd(arm->base + 0x4cu);
+		if (pda != 0u) {
+			c2q_b_win_wr(arm->base + 0x4cu, 0u);
+		}
+		uint32_t blksize = (bxinfo & 0x200u) ? 1024u : 8192u;
+		uint32_t bsz = ((bxinfo & 0x7fu) + 1u) * blksize;
+		memsize += bsz;
+		printf("c2q_wifi: p2a bank%u info=%#x pda=%#x sz=%#x\n", idx, bxinfo, pda, bsz);
+	}
+	printf("c2q_wifi: p2a tcm_ramsize cap=%#x banks=%u+%u total=%#x\n", corecap, nab, nbb, memsize);
+	return memsize;
+}
+
 static bool
 c2q_w_bcmdhd_phase2a(void)
 {
@@ -319,10 +344,16 @@ c2q_w_bcmdhd_phase2a(void)
 	}
 	uint32_t p2step = 6u;
 	uint32_t ramsize = C2Q_BCM4375_RAMSIZE;
+	uint32_t wd_reset = 0u;
+	bool ramsize_forced = false;
 	(void)PE_parse_boot_argn("c2q_wifi_p2step", &p2step, sizeof(p2step));
-	(void)PE_parse_boot_argn("c2q_wifi_ramsize", &ramsize, sizeof(ramsize));
-	if (ramsize < 0x140000u || ramsize > 0x280000u) {
+	if (PE_parse_boot_argn("c2q_wifi_ramsize", &ramsize, sizeof(ramsize)) && ramsize != 0u) {
+		ramsize_forced = true;
+	}
+	(void)PE_parse_boot_argn("c2q_wifi_wd", &wd_reset, sizeof(wd_reset));
+	if (ramsize < 0x100000u || ramsize > 0x380000u) {
 		ramsize = C2Q_BCM4375_RAMSIZE;
+		ramsize_forced = false;
 	}
 	/* Disable ASPM L0s/L1 on EP link control (0xbc) for clean FW boot. */
 	c2q_w_mark("[P0]");
@@ -334,6 +365,11 @@ c2q_w_bcmdhd_phase2a(void)
 	}
 
 	c2q_w_mark("[P1]");
+	if (wd_reset != 0u) {
+		c2q_b_win_wr(C2Q_BRCM_CC_BASE + 0x80u, 4u);
+		IOSleep(100);
+		printf("c2q_wifi: p2a ChipCommon watchdog reset done\n");
+	}
 	uint32_t chipid_reg = c2q_b_win_rd(C2Q_BRCM_CC_BASE + C2Q_BRCM_CC_CHIPID);
 	uint32_t chipid = chipid_reg & 0xffffu;
 	uint32_t chiprev = (chipid_reg >> 16) & 0x0fu;
@@ -395,6 +431,14 @@ c2q_w_bcmdhd_phase2a(void)
 	    is_ca7 ? "ca7" : "cr4", arm_cap, arm_io0,
 	    c2q_b_win_rd(arm->wrap + C2Q_BCMA_IOCTL), arm_rc0,
 	    c2q_b_win_rd(arm->wrap + C2Q_BCMA_RESET_CTL));
+	if (!is_ca7) {
+		uint32_t hw_ramsize = c2q_b_tcm_ramsize(arm);
+		if (!ramsize_forced && hw_ramsize >= 0x100000u && hw_ramsize <= 0x380000u) {
+			ramsize = hw_ramsize;
+		}
+		printf("c2q_wifi: p2a hw_ramsize=%#x effective_ramsize=%#x (forced=%u)\n",
+		    hw_ramsize, ramsize, ramsize_forced ? 1u : 0u);
+	}
 	for (unsigned i = 0u; i < 2u; i++) {
 		const struct c2q_brcm_core *d11 = c2q_b_find_core(C2Q_BCMA_CORE_80211, i);
 		if (d11) {
@@ -467,10 +511,12 @@ c2q_w_bcmdhd_phase2a(void)
 	c2q_b_tcm_copy_to(nv_at, nv_buf, nv_len);
 	kmem_free(kernel_map, nv_va, round_page(32768u));
 	__builtin_arm_dsb(0xf);
+	uint32_t nv0_pre = c2q_b_tcm_rd32(nv_at);
+	uint32_t nv_end_pre = c2q_b_tcm_rd32(top_slot);
 	c2q_w_mark("[P4c]");
 	if (p2step < 6u) {
-		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 FW write (fw0=%#x nv0=%#x)\n",
-		    p2step, c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE), c2q_b_tcm_rd32(nv_at));
+		printf("c2q_wifi: p2a stopped at p2step=%u after BAR2 FW write (fw0=%#x nv0=%#x nv_end=%#x)\n",
+		    p2step, c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE), nv0_pre, nv_end_pre);
 		return false;
 	}
 	c2q_w_mark("[P5]");
@@ -499,9 +545,9 @@ c2q_w_bcmdhd_phase2a(void)
 	if (shared_addr == 0u) {
 		uint32_t pcie_is = (pcie2->rev >= 64u) ? c2q_b_win_rd(pcie2->base + 0xc10u) : c2q_b_win_rd(pcie2->base + 0x020u);
 		uint32_t pcie_mb = (pcie2->rev >= 64u) ? c2q_b_win_rd(pcie2->base + C2Q_PCIE2_64_MAILBOXINT) : c2q_b_win_rd(pcie2->base + C2Q_PCIE2_MAILBOXINT);
-		printf("c2q_wifi: p2a shared_addr timeout (top=%#x fw0=%#x nv0=%#x nv_end=%#x tcm0=%#x->%#x/%#x/%#x/%#x arm=%#x/%#x pcie=%#x/%#x)\n",
+		printf("c2q_wifi: p2a shared_addr timeout (top=%#x fw0=%#x nv0=%#x->%#x nv_end=%#x->%#x tcm0=%#x->%#x/%#x/%#x/%#x arm=%#x/%#x pcie=%#x/%#x)\n",
 		    c2q_b_tcm_rd32(top_slot), c2q_b_tcm_rd32(C2Q_BCM4375_RAMBASE),
-		    c2q_b_tcm_rd32(nv_at), c2q_b_tcm_rd32(nv_at + nv_len - 4u),
+		    nv0_pre, c2q_b_tcm_rd32(nv_at), nv_end_pre, c2q_b_tcm_rd32(nv_at + nv_len - 4u),
 		    tcm0_pre, tcm0_post, c2q_b_tcm_rd32(4u), c2q_b_tcm_rd32(8u), c2q_b_tcm_rd32(12u),
 		    c2q_b_win_rd(arm->wrap + C2Q_BCMA_IOCTL), c2q_b_win_rd(arm->wrap + C2Q_BCMA_RESET_CTL),
 		    pcie_is, pcie_mb);

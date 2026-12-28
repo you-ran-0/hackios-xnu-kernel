@@ -353,6 +353,10 @@ def main() -> None:
     must_replace(
         rd_f,
         "         unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;\n"
+        "         /* Bit 8 is a coverage proof, not DontCare. fd6 consumes it only\n"
+        "          * after program lookup succeeds and the draw has been emitted. */\n"
+        "         if (overwrite && !(redirect_mask & 1u))\n"
+        "            undefined |= 1u << PIPE_MAX_COLOR_BUFS;\n"
         "         if (undefined)\n"
         "            fd_cbufs_undefined(pipe, undefined);\n"
         "         pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);\n"
@@ -365,6 +369,10 @@ def main() -> None:
         "            (draw->scissor[0] != 0 || draw->scissor[1] != 0 || draw->scissor[2] < w || draw->scissor[3] < h);\n"
         "         bool keep_contents = (keep_mode == 2) || (keep_mode == 1 && partial_scissor);\n"
         "         unsigned undefined = (device->software || keep_contents) ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;\n"
+        "         /* Bit 8 is a coverage proof, not DontCare. fd6 consumes it only\n"
+        "          * after program lookup succeeds and the draw has been emitted. */\n"
+        "         if (overwrite && !(redirect_mask & 1u) && !keep_contents)\n"
+        "            undefined |= 1u << PIPE_MAX_COLOR_BUFS;\n"
         "         if (undefined)\n"
         "            fd_cbufs_undefined(pipe, undefined);\n"
         "         pipe->draw_vbo(pipe, &info, 0, NULL, &sc, 1);\n"
@@ -372,7 +380,30 @@ def main() -> None:
         "            fd_cbufs_undefined(pipe, 0);\n"
         "         if ((draw->discard >> 16) != 0 && !device->software && !keep_contents)\n"
         "            fd_cbufs_discard(pipe, draw->discard >> 16 & 0xffu & ~redirect_mask, draw->discard >> 24 & 1u);",
-        "guard partial-scissor dontCare discards",
+        "guard partial-scissor dontCare discards (31f21d6)",
+    )
+
+    # 6. Fix Control Center rectangular alpha corruption on Adreno 650 (fb_read CCU/UCHE barrier)
+    fd6_draw = air_dir.parents[1] / "gallium" / "drivers" / "freedreno" / "a6xx" / "fd6_draw.cc"
+    assert fd6_draw.is_file(), f"missing {fd6_draw}"
+    must_replace(
+        fd6_draw,
+        "   if (unlikely(emit.fs->fb_read) && !ctx->batch->prev_draw_read_fb) {\n"
+        "      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;\n"
+        "      if (CHIP >= A8XX)\n"
+        "         ctx->batch->barrier |= FD6_INVALIDATE_CCHE;\n"
+        "   }",
+        "   static int c2q_fb_read_once = -1;\n"
+        "   if (unlikely(c2q_fb_read_once < 0)) {\n"
+        "      const char *e = getenv(\"ANNIBALE_FB_READ_ONCE\");\n"
+        "      c2q_fb_read_once = (e && e[0] == '1') ? 1 : 0;\n"
+        "   }\n"
+        "   if (unlikely(emit.fs->fb_read) && (!c2q_fb_read_once || !ctx->batch->prev_draw_read_fb)) {\n"
+        "      ctx->batch->barrier |= FD6_FLUSH_CCU_COLOR | FD6_INVALIDATE_CACHE;\n"
+        "      if (CHIP >= A8XX)\n"
+        "         ctx->batch->barrier |= FD6_INVALIDATE_CCHE;\n"
+        "   }",
+        "flush CCU/UCHE on every fb_read draw for A650 (ANNIBALE_FB_READ_ONCE=1 to restore)",
     )
 
     # Check if air_metal_bind.inc uses any un-included symbol (e.g. UINT_MAX) -> fine, stdint/limits included

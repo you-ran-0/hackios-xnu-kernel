@@ -774,7 +774,10 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		made.sample_count = 1;
 		made.type = made.type == MTLTextureType2DMultisampleArray ? MTLTextureType2DArray : MTLTextureType2D;
 	}
-	struct rwa_texture *texture = mesa.texture_create(_mesa, &made, why, sizeof(why));
+	struct rwa_texture *texture =
+	    ([descriptor storageMode] == 3 && mesa.texture_create_memoryless != NULL)
+	    ? mesa.texture_create_memoryless(_mesa, &made, why, sizeof(why))
+	    : mesa.texture_create(_mesa, &made, why, sizeof(why));
 	if (texture == NULL) {
 		rw_print("%s\n", why);
 		return nil;
