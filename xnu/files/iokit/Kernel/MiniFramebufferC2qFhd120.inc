@@ -57,8 +57,11 @@
 #define C2Q_DSI_CLK_FORCE_ON    0x00200b3fu
 #define C2Q_DSI_TPG_CTRL        0x15cu
 #define C2Q_DSI_TPG_FIFO        0x17cu
+#define C2Q_DSI_MDP_CTRL2       0x1b8u
+#define C2Q_DSI_TIMING_DB_MODE  0x1e8u
 #define C2Q_DSI_TPG_FIFO_RESET  0x1ecu
 #define C2Q_DSI_REG_390         0x390u
+#define C2Q_DSI_FIFO_ERR_CLEAR  0x88880480u
 
 #define C2Q_DSI_CTRL_ON         0x5u
 #define C2Q_DSI_TRIG_BLK_FRAME  (1u << 12)
@@ -309,8 +312,9 @@ c2q_dsi_soft_reset(vm_offset_t dsi)
 }
 
 /* SM8250 dsi_ctrl_timing_setup / dsi_ctrl_hw_cmn_setup_cmd_stream:
- * Toggle CMD_MODE_EN (bit 2) off, update compression + MDP stream0 geometry, re-enable CMD_MODE_EN.
- * Do NOT pulse DSI_SOFT_RESET afterward (that wipes/desyncs the new stream config). */
+ * Toggle CMD_MODE_EN (bit 2) off, ensure TIMING_DB_MODE=0 so writes latch immediately,
+ * update compression + MDP stream0/stream1 geometry, clear sticky FIFO underflow bits,
+ * and re-enable CMD_MODE_EN. Do NOT pulse DSI_SOFT_RESET afterward. */
 static void
 c2q_dsi_update_cmd_geom(vm_offset_t dsi, uint32_t r058, uint32_t r05c, uint32_t r2ac)
 {
@@ -318,10 +322,14 @@ c2q_dsi_update_cmd_geom(vm_offset_t dsi, uint32_t r058, uint32_t r05c, uint32_t 
 
 	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl & ~0x4u);
 	IODelay(10);
+	c2q_dsi_wr(dsi, C2Q_DSI_TIMING_DB_MODE, 0u);
 	c2q_dsi_wr(dsi, 0x2a8u, 0x00003901u);
 	c2q_dsi_wr(dsi, 0x2acu, r2ac);
 	c2q_dsi_wr(dsi, 0x058u, r058);
+	c2q_dsi_wr(dsi, 0x060u, r058);
 	c2q_dsi_wr(dsi, 0x05cu, r05c);
+	c2q_dsi_wr(dsi, 0x064u, r05c);
+	c2q_dsi_wr(dsi, C2Q_DSI_FIFO_STATUS, C2Q_DSI_FIFO_ERR_CLEAR);
 	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl);
 }
 
@@ -606,10 +614,10 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	bool latch_min = (gFhd120 & 262144u) != 0u;
 
 	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar & ~FLIP_AUTOREFRESH_ENABLE);
-	for (unsigned i = 0; i < 30u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u; i++) {
+	for (unsigned i = 0; i < 40u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x7u) != 0u; i++) {
 		IOSleep(1);
 	}
-	if ((c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u || c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL) != 0u) {
+	if ((c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x7u) != 0u || c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL) != 0u) {
 		uint32_t s0 = c2q_dsi_rd(dsi, C2Q_DSI_STATUS);
 		uint32_t f0 = c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS);
 		uint32_t t0 = c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL);
@@ -796,8 +804,12 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		gC2qWqhdSaved.lm_out[p] = flip_rd(FLIP_LM(p) + 4u);
 	}
 	if (diag_rw) {
-		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: saved src_img=%08x/%08x lm_out=%08x/%08x\n",
-		    gC2qWqhdSaved.src_img_size[0], gC2qWqhdSaved.src_img_size[1],
+		uint32_t ctl0 = FLIP_CTL(flip.ctl);
+		uint32_t dsc0 = FLIP_MDP + 0x80000u;
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: ctl%u active m3d=%08x dsc=%08x intf=%08x dsc0[00/04]=%08x/%08x dsi[1b8/1e8]=%08x/%08x lm_out=%08x/%08x\n",
+		    flip.ctl, flip_rd(ctl0 + 0xe4u), flip_rd(ctl0 + 0xe8u), flip_rd(ctl0 + 0xf4u),
+		    flip_rd(dsc0 + 0x00u), flip_rd(dsc0 + 0x04u),
+		    c2q_dsi_rd(dsi, C2Q_DSI_MDP_CTRL2), c2q_dsi_rd(dsi, C2Q_DSI_TIMING_DB_MODE),
 		    gC2qWqhdSaved.lm_out[0], gC2qWqhdSaved.lm_out[1]);
 	}
 	for (unsigned d = 0; d < 2u; d++) {
@@ -846,12 +858,10 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	/* Program dual-pipe VIG0+VIG1 -> LM0+LM1 -> DSC0+DSC1 for native 1080x2316 (540+540x2316).
 	 * On SM8250 both VIG pipes use SRC0_ADDR=fb_pa (offset 0) and select halves via SRC_XY. */
 	uint32_t sz_half = (C2Q_FHD_H << 16) | C2Q_FHD_HALF_W;
-	uint32_t sz_full = (C2Q_FHD_H << 16) | C2Q_FHD_W;
 	for (unsigned p = 0; p < 2u; p++) {
 		uint32_t b = FLIP_MDP + flipPipe[p].base;
 		uint32_t xoff = p == 0u ? 0u : C2Q_FHD_HALF_W;
 		flip_wr(b + FLIP_SSPP_SRC_SIZE, sz_half);
-		flip_wr(b + C2Q_SSPP_SRC_IMG_SIZE, sz_full);
 		flip_wr(b + FLIP_SSPP_SRC_XY, xoff);
 		flip_wr(b + FLIP_SSPP_OUT_SIZE, sz_half);
 		flip_wr(b + FLIP_SSPP_OUT_XY, xoff);
@@ -893,9 +903,10 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	uint32_t ctl = FLIP_CTL(flip.ctl);
 	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX | C2Q_CTL_FLUSH_INTF_IDX;
 	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
-	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << (flip.intf > 0u ? flip.intf - 1u : 0u));
-	if ((flip_rd(ctl + FLIP_CTL_TOP) & (1u << 17)) != 0u) {
-		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, 0x1u);
+	/* SM8250 sde_hw_ctl.c: CTL_INTF_ACTIVE & CTL_INTF_FLUSH both use BIT(intf_idx - INTF_0) = BIT(flip.intf) = 0x2 for INTF_1. */
+	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << flip.intf);
+	if (flip_rd(ctl + 0xe4u) != 0u) {
+		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, flip_rd(ctl + 0xe4u));
 		flush_mask |= C2Q_CTL_FLUSH_M3D_IDX;
 	}
 	flip_wr(ctl + FLIP_CTL_FLUSH, flush_mask);
@@ -924,7 +935,7 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	/* Samsung HS_NM_MULTI_RES_FIRST: send VRR_120HS after at least one clean 1080x2316 frame. */
 	if (want_vrr120) {
 		flip_wr(i1 + FLIP_INTF_AUTOREFRESH, saved_ar & ~FLIP_AUTOREFRESH_ENABLE);
-		for (unsigned i = 0; i < 30u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u; i++) {
+		for (unsigned i = 0; i < 40u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x7u) != 0u; i++) {
 			IOSleep(1);
 		}
 		IOSleep(2);
@@ -979,8 +990,16 @@ c2q_fhd120_restore_wqhd(void)
 	uint32_t i1 = FLIP_INTF(flip.intf ? flip.intf : 1u);
 	uint32_t ctl = FLIP_CTL(flip.ctl);
 	flip_wr(i1 + FLIP_INTF_AUTOREFRESH, gC2qWqhdSaved.ar & ~FLIP_AUTOREFRESH_ENABLE);
-	for (unsigned i = 0; i < 30u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u; i++) {
+	for (unsigned i = 0; i < 40u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x7u) != 0u; i++) {
 		IOSleep(1);
+	}
+	if ((c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x7u) != 0u || c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL) != 0u) {
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_CTRL, 0u);
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_FIFO_RESET, 1u);
+		IODelay(5);
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_FIFO_RESET, 0u);
+		c2q_dsi_soft_reset(dsi);
+		c2q_dsi_wr(dsi, C2Q_DSI_FIFO_STATUS, C2Q_DSI_FIFO_ERR_CLEAR);
 	}
 	IOSleep(10);
 	/* Samsung HS_NM_VRR_FIRST: return to 60NS before WQHD multi-res + PPS. */
@@ -1015,9 +1034,9 @@ c2q_fhd120_restore_wqhd(void)
 	}
 	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX | C2Q_CTL_FLUSH_INTF_IDX;
 	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
-	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << (flip.intf > 0u ? flip.intf - 1u : 0u));
-	if ((flip_rd(ctl + FLIP_CTL_TOP) & (1u << 17)) != 0u) {
-		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, 0x1u);
+	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << flip.intf);
+	if (flip_rd(ctl + 0xe4u) != 0u) {
+		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, flip_rd(ctl + 0xe4u));
 		flush_mask |= C2Q_CTL_FLUSH_M3D_IDX;
 	}
 	flip_wr(ctl + FLIP_CTL_FLUSH, flush_mask);
