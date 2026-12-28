@@ -184,21 +184,29 @@ c2q_tlmm_get_in(vm_offset_t base, uint32_t pin)
 }
 
 /* ---- Open-drain GPIO bitbang I2C (~350 kHz Fast Mode, clock-stretching safe) ---- */
+/* Precomputed SM8250 TLMM config words (func=0, pull=3 PU, drv=1 4mA; OE bit 9).
+ * Pin IN_OUT (+0x04) is cleared to 0 once in bus_recover so OE=1 always drives low
+ * without read-modify-write + double DSB on every single bit transition. */
+#define C2Q_TLMM_OD_IN          (3u | (1u << 6))
+#define C2Q_TLMM_OD_LOW         (3u | (1u << 6) | (1u << 9))
+
+static inline void
+c2q_tlmm_set_od(vm_offset_t base, uint32_t pin, bool high)
+{
+	*(volatile uint32_t *)(base + pin * 0x1000u) = high ? C2Q_TLMM_OD_IN : C2Q_TLMM_OD_LOW;
+	__builtin_arm_dsb(0xf);
+}
 
 static void
 c2q_i2c_sda(vm_offset_t base, uint32_t sda_pin, bool high)
 {
-	if (high) {
-		c2q_tlmm_config_pin(base, sda_pin, 0u, 3u, 1u, false, false);
-	} else {
-		c2q_tlmm_config_pin(base, sda_pin, 0u, 3u, 1u, true, false);
-	}
+	c2q_tlmm_set_od(base, sda_pin, high);
 }
 
 static bool
 c2q_i2c_scl_high(vm_offset_t base, uint32_t scl_pin)
 {
-	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, false, false);
+	c2q_tlmm_set_od(base, scl_pin, true);
 	for (uint32_t i = 0; i < 500u; i++) {
 		if (c2q_tlmm_get_in(base, scl_pin)) {
 			c2q_udelay(1u);
@@ -212,7 +220,7 @@ c2q_i2c_scl_high(vm_offset_t base, uint32_t scl_pin)
 static void
 c2q_i2c_scl_low(vm_offset_t base, uint32_t scl_pin)
 {
-	c2q_tlmm_config_pin(base, scl_pin, 0u, 3u, 1u, true, false);
+	c2q_tlmm_set_od(base, scl_pin, false);
 	c2q_udelay(1u);
 }
 
@@ -229,6 +237,9 @@ c2q_i2c_stop(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 static void
 c2q_i2c_bus_recover(vm_offset_t base, uint32_t sda_pin, uint32_t scl_pin)
 {
+	/* Pre-clear output latches once so open-drain OE=1 always pulls low. */
+	c2q_reg_wr(base, sda_pin * 0x1000u + 0x04u, 0u);
+	c2q_reg_wr(base, scl_pin * 0x1000u + 0x04u, 0u);
 	c2q_i2c_sda(base, sda_pin, true);
 	(void)c2q_i2c_scl_high(base, scl_pin);
 	if (c2q_tlmm_get_in(base, sda_pin)) {

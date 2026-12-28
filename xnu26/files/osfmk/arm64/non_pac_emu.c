@@ -366,6 +366,12 @@ static uint64_t g_non_pac_batch_pages = 0;
 static uint32_t g_non_pac_skip_log_cnt = 0;
 static uint64_t g_non_pac_race_cnt = 0;
 static uint32_t g_non_pac_race_log_cnt = 0;
+static uint64_t g_non_pac_m2_emu_cnt = 0;
+static uint64_t g_non_pac_m2_pacga_cnt = 0;
+static uint64_t g_non_pac_m2_ldra_cnt = 0;
+static uint64_t g_non_pac_m2_tagged_cnt = 0;
+static uint64_t g_non_pac_m2_other_cnt = 0;
+static uint32_t g_non_pac_m2_log_cnt = 0;
 
 int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
 bool non_pac_rw_is_armed(void);
@@ -704,6 +710,7 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 		return 1;
 	}
 
+	uint32_t m2_reason = 0u; /* 0=non-rw, 1=unarmed, 2=tagged, 3=rw-failed */
 	if (g_non_pac_emu_mode >= 2 && d.action == NON_PAC_REWRITE) {
 		uint32_t armed = os_atomic_load(&g_non_pac_rw_armed, acquire);
 		if (!armed) {
@@ -720,7 +727,9 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 				armed = 1u;
 			}
 		}
-		if (armed) {
+		if (!armed) {
+			m2_reason = 1u;
+		} else {
 			if (xnu_non_pac_rewrite_safe(d, ss)) {
 				uint32_t want_batch = 0u;
 				if (g_non_pac_batch != 0u &&
@@ -764,11 +773,15 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 					}
 					return 0;
 				}
-			} else if (os_atomic_load(&g_non_pac_skip_log_cnt, relaxed) < 8) {
-				os_atomic_inc(&g_non_pac_skip_log_cnt, relaxed);
-				if (irqs_on) {
-					printf("non_pac_emu: skip rw (tagged) pc=0x%llx insn=0x%08x kind=%d\n",
-					    (unsigned long long)pc_untagged, insn, (int)d.kind);
+				m2_reason = 3u;
+			} else {
+				m2_reason = 2u;
+				if (os_atomic_load(&g_non_pac_skip_log_cnt, relaxed) < 8) {
+					os_atomic_inc(&g_non_pac_skip_log_cnt, relaxed);
+					if (irqs_on) {
+						printf("non_pac_emu: skip rw (tagged) pc=0x%llx insn=0x%08x kind=%d\n",
+						    (unsigned long long)pc_untagged, insn, (int)d.kind);
+					}
 				}
 			}
 		}
@@ -799,6 +812,40 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 					kprintf("non_pac_emu: #%llu pc=0x%llx insn=0x%08x kind=%d -> next=0x%llx\n",
 					    (unsigned long long)n, (unsigned long long)ss->pc,
 					    insn, (int)d.kind, (unsigned long long)regs.pc);
+				}
+			}
+		} else if (g_non_pac_emu_mode >= 2) {
+			uint64_t n = os_atomic_inc(&g_non_pac_m2_emu_cnt, relaxed);
+			if (d.kind == NON_PAC_KIND_PACGA) {
+				os_atomic_inc(&g_non_pac_m2_pacga_cnt, relaxed);
+			} else if (d.kind == NON_PAC_KIND_LDRA) {
+				os_atomic_inc(&g_non_pac_m2_ldra_cnt, relaxed);
+			} else if (m2_reason == 2u) {
+				os_atomic_inc(&g_non_pac_m2_tagged_cnt, relaxed);
+			} else {
+				os_atomic_inc(&g_non_pac_m2_other_cnt, relaxed);
+			}
+			uint32_t mlog = os_atomic_load(&g_non_pac_m2_log_cnt, relaxed);
+			if (mlog < 16u || (n & (n - 1ULL)) == 0ULL) {
+				if (mlog < 16u) {
+					os_atomic_inc(&g_non_pac_m2_log_cnt, relaxed);
+				}
+				uint64_t c_pg = os_atomic_load(&g_non_pac_m2_pacga_cnt, relaxed);
+				uint64_t c_ld = os_atomic_load(&g_non_pac_m2_ldra_cnt, relaxed);
+				uint64_t c_tg = os_atomic_load(&g_non_pac_m2_tagged_cnt, relaxed);
+				uint64_t c_ot = os_atomic_load(&g_non_pac_m2_other_cnt, relaxed);
+				if (irqs_on) {
+					printf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu other=%llu)\n",
+					    (unsigned long long)n, (unsigned long long)pc_untagged,
+					    insn, (int)d.kind, m2_reason,
+					    (unsigned long long)c_pg, (unsigned long long)c_ld,
+					    (unsigned long long)c_tg, (unsigned long long)c_ot);
+				} else {
+					kprintf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu other=%llu)\n",
+					    (unsigned long long)n, (unsigned long long)pc_untagged,
+					    insn, (int)d.kind, m2_reason,
+					    (unsigned long long)c_pg, (unsigned long long)c_ld,
+					    (unsigned long long)c_tg, (unsigned long long)c_ot);
 				}
 			}
 		}

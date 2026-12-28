@@ -70,6 +70,9 @@ rw_texture_has_iosurface(id texture)
 	unsigned _fragmentTextureCount, _fragmentSamplerCount, _vertexTextureCount, _vertexSamplerCount;
 	BOOL _ended, _complained, _importedColorPassBegun;
 	unsigned _directResolveMask;
+	id _inlineBuf;
+	NSUInteger _inlineOff;
+	NSMutableArray *_inlineSlabs;
 }
 
 - (instancetype)initWithAnnibaleCommandBuffer:(AnnibaleMetalCommandBuffer *)commandBuffer
@@ -310,21 +313,53 @@ rw_texture_has_iosurface(id texture)
 	}
 }
 
+- (id)annibaleStageInlineBytes:(const void *)bytes
+			length:(NSUInteger)length
+		     outOffset:(NSUInteger *)outOffset
+{
+	if (bytes == NULL || length == 0 || length > 16384u) {
+		*outOffset = 0;
+		return [[[self device] newBufferWithBytes:bytes length:length options:0] autorelease];
+	}
+	NSUInteger aligned = (length + 63u) & ~(NSUInteger)63u;
+	if (_inlineBuf == nil || _inlineOff + aligned > 65536u) {
+		id slab = [[self device] newBufferWithLength:65536u options:0];
+		if (slab == nil || [slab contents] == NULL) {
+			[slab release];
+			*outOffset = 0;
+			return [[[self device] newBufferWithBytes:bytes length:length options:0] autorelease];
+		}
+		if (_inlineSlabs == nil) {
+			_inlineSlabs = [[NSMutableArray alloc] initWithCapacity:4];
+		}
+		[_inlineSlabs addObject:slab];
+		[slab release];
+		_inlineBuf = slab;
+		_inlineOff = 0;
+	}
+	memcpy((uint8_t *)[_inlineBuf contents] + _inlineOff, bytes, length);
+	*outOffset = _inlineOff;
+	_inlineOff += aligned;
+	return _inlineBuf;
+}
+
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [self annibaleStageInlineBytes:bytes length:length outOffset:&offset];
 
 	if (buffer != nil) {
-		[self setVertexBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setVertexBuffer:buffer offset:offset atIndex:index];
 	}
 }
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	id buffer = [[self device] newBufferWithBytes:bytes length:length options:0];
+	NSUInteger offset = 0;
+	id buffer = [self annibaleStageInlineBytes:bytes length:length outOffset:&offset];
 
 	if (buffer != nil) {
-		[self setFragmentBuffer:[buffer autorelease] offset:0 atIndex:index];
+		[self setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
 }
 

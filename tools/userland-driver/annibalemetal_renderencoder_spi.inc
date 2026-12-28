@@ -795,6 +795,9 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_resolveTo[i] release];
 	}
 	[_depth release];
+	[_inlineSlabs release];
+	_inlineSlabs = nil;
+	_inlineBuf = nil;
 	[super dealloc];
 }
 

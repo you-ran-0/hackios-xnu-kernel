@@ -144,12 +144,12 @@ jobs:
           set -euo pipefail
           DRV="$GITHUB_WORKSPACE/k90/tools/userland-driver"
           OUT="$GITHUB_WORKSPACE/out"
-          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fno-objc-arc \
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fno-objc-arc \
             -I"$DRV" -bundle \
             -framework Foundation -framework IOKit -framework Metal -lobjc \
             -o "$OUT/AnnibaleMetal" "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m"
           codesign --force --sign - "$OUT/AnnibaleMetal"
-          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O1 -fno-objc-arc \
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -O2 -fno-objc-arc \
             -I"$DRV" -dynamiclib -install_name /annibale/lib/libannibalemetal.dylib \
             -framework Foundation -framework IOKit -framework Metal -lobjc \
             -o "$OUT/libannibalemetal.dylib" "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m"

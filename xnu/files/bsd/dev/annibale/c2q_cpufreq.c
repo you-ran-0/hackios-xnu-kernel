@@ -62,10 +62,10 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define C2Q_NO_READING          (-10000)
 
 #define C2Q_TICK_MS             50u
-#define C2Q_DOWN_MS             150u
-#define C2Q_BOOST_MS            500u
+#define C2Q_DOWN_MS             300u
+#define C2Q_BOOST_MS            1500u
 #define C2Q_BOOT_BOOST_MS       15000u
-#define C2Q_BUSY_TARGET         800u
+#define C2Q_BUSY_TARGET         650u
 #define C2Q_REPORT_MS           30000u
 
 /* Stay strictly below SM8250 hardware LMh (~85 C cliff that slashes Gold to 1056 MHz). */

@@ -85,6 +85,17 @@ rwa_keep_dontcare_env(void)
    }
    return cached;
 }
+
+static int
+rwa_cc_trace_env(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("ANNIBALE_CC_TRACE");
+      cached = (e && e[0] != '\\0' && e[0] != '0') ? 1 : 0;
+   }
+   return cached;
+}
 """
 
 
@@ -349,7 +360,44 @@ def main() -> None:
         "compute bind_stage",
     )
 
-    # 5. Guard MTLLoadActionDontCare / storeActionDontCare discard on partial scissored draws
+    # 5a. Guard fbfetch DontCare zero-clear on partial scissored draws (preserving initial_zero)
+    #     + optional ANNIBALE_CC_TRACE=1 partial-scissor diagnostic logger
+    must_replace(
+        rd_f,
+        "   unsigned fbfetch_zero =\n"
+        "      rwa_fbfetch_dontcare_mask(draw->color_count, draw->discard, draw->clear_color != NULL,\n"
+        "                                render->finfo.fbfetch_targets) & ~redirect_mask;\n"
+        "   fbfetch_zero |= initial_zero;\n"
+        "   clear_bound_attachments(pipe, draw);\n"
+        "   if (fbfetch_zero)\n"
+        "      clear_fbfetch_dontcare_attachments(pipe, draw, fbfetch_zero);",
+        "   int keep_mode = rwa_keep_dontcare_env();\n"
+        "   bool partial_scissor = draw->scissor != NULL &&\n"
+        "      (draw->scissor[0] != 0 || draw->scissor[1] != 0 || draw->scissor[2] < w || draw->scissor[3] < h);\n"
+        "   bool keep_contents = (keep_mode == 2) || (keep_mode == 1 && partial_scissor);\n"
+        "   unsigned fbfetch_dc =\n"
+        "      rwa_fbfetch_dontcare_mask(draw->color_count, draw->discard, draw->clear_color != NULL,\n"
+        "                                render->finfo.fbfetch_targets) & ~redirect_mask;\n"
+        "   unsigned fbfetch_zero = (keep_contents ? 0u : fbfetch_dc) | initial_zero;\n"
+        "   if (unlikely(partial_scissor && rwa_cc_trace_env())) {\n"
+        "      static unsigned cc_logged = 0;\n"
+        "      if (cc_logged < 128u) {\n"
+        "         cc_logged++;\n"
+        "         printf(\"rwa_cc_trace #%u: %ux%u sc=(%u,%u,%u,%u) disc=%#x fb_tgt=%#x fbdc=%#x init0=%#x ovw=%u redir=%#x ncb=%u clr=%u keep=%u\\n\",\n"
+        "                cc_logged, w, h, draw->scissor[0], draw->scissor[1], draw->scissor[2], draw->scissor[3],\n"
+        "                draw->discard, render->finfo.fbfetch_targets, fbfetch_dc, initial_zero,\n"
+        "                overwrite ? 1u : 0u, redirect_mask, draw->color_count,\n"
+        "                draw->clear_color != NULL ? 1u : 0u, keep_contents ? 1u : 0u);\n"
+        "         fflush(stdout);\n"
+        "      }\n"
+        "   }\n"
+        "   clear_bound_attachments(pipe, draw);\n"
+        "   if (fbfetch_zero)\n"
+        "      clear_fbfetch_dontcare_attachments(pipe, draw, fbfetch_zero);",
+        "guard partial-scissor fbfetch dontCare clear + ANNIBALE_CC_TRACE",
+    )
+
+    # 5b. Guard MTLLoadActionDontCare / storeActionDontCare discard on partial scissored draws
     must_replace(
         rd_f,
         "         unsigned undefined = device->software ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;\n"
@@ -364,10 +412,6 @@ def main() -> None:
         "            fd_cbufs_undefined(pipe, 0);\n"
         "         if ((draw->discard >> 16) != 0 && !device->software)\n"
         "            fd_cbufs_discard(pipe, draw->discard >> 16 & 0xffu & ~redirect_mask, draw->discard >> 24 & 1u);",
-        "         int keep_mode = rwa_keep_dontcare_env();\n"
-        "         bool partial_scissor = draw->scissor != NULL &&\n"
-        "            (draw->scissor[0] != 0 || draw->scissor[1] != 0 || draw->scissor[2] < w || draw->scissor[3] < h);\n"
-        "         bool keep_contents = (keep_mode == 2) || (keep_mode == 1 && partial_scissor);\n"
         "         unsigned undefined = (device->software || keep_contents) ? 0 : draw->discard & 0xffu & ~redirect_mask & ~fbfetch_zero;\n"
         "         /* Bit 8 is a coverage proof, not DontCare. fd6 consumes it only\n"
         "          * after program lookup succeeds and the draw has been emitted. */\n"

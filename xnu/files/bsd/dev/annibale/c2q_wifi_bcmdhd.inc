@@ -47,6 +47,9 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 /* Note20U BCM4375B1 verified RAM layout (bar1_switch_enab=0) */
 #define C2Q_BCM4375_RAMBASE         0x00170000u
 #define C2Q_BCM4375_RAMSIZE         0x00190000u
+/* Samsung bcmdhd_101_16 dhdpcie_wrt_rnd() / include/bcmrand.h + include/bcmutils.h */
+#define C2Q_BCM_NVRAM_RNG_SIGNATURE 0xFEEDC0DEu
+#define C2Q_BCM_ENTROPY_HOST_NBYTES 128u
 
 /* pciedev_shared_t offsets (brcmfmac pcie.c, proto v5..v7) */
 #define C2Q_SH_FLAGS                0u
@@ -510,6 +513,32 @@ c2q_w_bcmdhd_phase2a(void)
 	uint32_t nv_at = C2Q_BCM4375_RAMBASE + ramsize - nv_len;
 	c2q_b_tcm_copy_to(nv_at, nv_buf, nv_len);
 	kmem_free(kernel_map, nv_va, round_page(32768u));
+	/* Samsung bcmdhd_101_16 dhdpcie_wrt_rnd(): write 128 B host entropy + {count, 0xFEEDC0DE}
+	 * metadata immediately below NVRAM so BCM_RNG_HOST_ENTROPY firmware boots cleanly. */
+	if (nv_at > C2Q_BCM4375_RAMBASE + (uint32_t)fw_sz + C2Q_BCM_ENTROPY_HOST_NBYTES + 16u) {
+		uint32_t rnd_meta_at = nv_at - 8u;
+		uint32_t rnd_data_at = rnd_meta_at - C2Q_BCM_ENTROPY_HOST_NBYTES;
+		uint8_t rnd_buf[C2Q_BCM_ENTROPY_HOST_NBYTES];
+		uint64_t seed = mach_absolute_time() ^ 0x9e3779b97f4a7c15ULL;
+		for (uint32_t k = 0u; k < C2Q_BCM_ENTROPY_HOST_NBYTES; k += 8u) {
+			seed += 0x9e3779b97f4a7c15ULL;
+			uint64_t z = seed;
+			z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+			z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+			z ^= (z >> 31);
+			if (z == 0ULL) {
+				z = 0x5a5aa5a512345678ULL;
+			}
+			memcpy(rnd_buf + k, &z, 8u);
+		}
+		c2q_b_tcm_copy_to(rnd_data_at, rnd_buf, C2Q_BCM_ENTROPY_HOST_NBYTES);
+		c2q_b_tcm_wr32(rnd_meta_at, C2Q_BCM_ENTROPY_HOST_NBYTES);
+		c2q_b_tcm_wr32(rnd_meta_at + 4u, C2Q_BCM_NVRAM_RNG_SIGNATURE);
+		__builtin_arm_dsb(0xf);
+		printf("c2q_wifi: p2a wrt_rnd data=%#x meta=%#x rb=(%u,%#x) nv_at=%#x\n",
+		    rnd_data_at, rnd_meta_at,
+		    c2q_b_tcm_rd32(rnd_meta_at), c2q_b_tcm_rd32(rnd_meta_at + 4u), nv_at);
+	}
 	__builtin_arm_dsb(0xf);
 	uint32_t nv0_pre = c2q_b_tcm_rd32(nv_at);
 	uint32_t nv_end_pre = c2q_b_tcm_rd32(top_slot);
@@ -523,11 +552,18 @@ c2q_w_bcmdhd_phase2a(void)
 
 	/* Release ARM core reset (brcmf_pcie_buscore_activate writes rstvec to TCM offset 0). */
 	uint32_t tcm0_pre = c2q_b_tcm_rd32(0u);
+	if (tcm0_pre == 0xffffffffu) {
+		printf("c2q_wifi: p2a WARNING TCM+0=0xffffffff (FLOPS vector may be secured)\n");
+	}
 	if (is_ca7) {
 		c2q_b_resetcore(arm, 0u, 0u, 0u);
 	} else {
 		c2q_b_tcm_wr32(0u, resetvec);
 		__builtin_arm_dsb(0xf);
+		uint32_t tcm0_chk = c2q_b_tcm_rd32(0u);
+		if (tcm0_chk != resetvec) {
+			printf("c2q_wifi: p2a WARNING TCM+0 write mismatch want=%#x got=%#x\n", resetvec, tcm0_chk);
+		}
 		c2q_b_resetcore(arm, C2Q_ARMCR4_IOCTL_CPUHALT, 0u, 0u);
 	}
 	uint32_t tcm0_post = c2q_b_tcm_rd32(0u);
@@ -577,5 +613,26 @@ c2q_w_bcmdhd_phase2a(void)
 	    "h2d_mb=%#x d2h_mb=%#x rings=%#x con=%#x\n",
 	    shared_addr, flags & 0xffu, flags, max_rx, rx_off,
 	    h2d_mb, d2h_mb, ring_info, con_ptr);
+	/* Dump firmware boot console (hnd_cons_t: +8=buf, +12=buf_size, +16=idx) if valid. */
+	if (con_ptr >= C2Q_BCM4375_RAMBASE && con_ptr < C2Q_BCM4375_RAMBASE + ramsize - 24u) {
+		uint32_t c_buf = c2q_b_tcm_rd32(con_ptr + 8u);
+		uint32_t c_sz = c2q_b_tcm_rd32(con_ptr + 12u);
+		uint32_t c_idx = c2q_b_tcm_rd32(con_ptr + 16u);
+		if (c_buf >= C2Q_BCM4375_RAMBASE && c_sz >= 64u && c_sz <= 0x10000u &&
+		    c_buf + c_sz <= C2Q_BCM4375_RAMBASE + ramsize && c_idx <= c_sz) {
+			char con_out[513];
+			uint32_t take = c_idx < 512u ? c_idx : 512u;
+			uint32_t start = c_idx > take ? (c_idx - take) : 0u;
+			for (uint32_t i = 0u; i < take; i++) {
+				uint32_t pos = start + i;
+				uint32_t w = c2q_b_tcm_rd32(c_buf + (pos & ~3u));
+				uint8_t ch = (uint8_t)((w >> ((pos & 3u) * 8u)) & 0xffu);
+				con_out[i] = (ch >= 0x20u && ch < 0x7fu) ? (char)ch : (ch == '\n' ? '|' : ' ');
+			}
+			con_out[take] = '\0';
+			printf("c2q_wifi: p2a fw_con(buf=%#x sz=%u idx=%u): %s\n",
+			    c_buf, c_sz, c_idx, con_out);
+		}
+	}
 	return true;
 }

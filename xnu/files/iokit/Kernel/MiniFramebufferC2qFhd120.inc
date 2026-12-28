@@ -292,22 +292,36 @@ c2q_dsi_send_pkt(vm_offset_t dsi, uint8_t dt, bool bta, const uint8_t *pay, uint
 	return ok ? NULL : "no DMA_DONE in 50 ms";
 }
 
-/* SM8250 dsi_ctrl_hw_cmn_soft_reset sequence: rewrite stream/compression regs with DSI_CTRL off. */
+/* SM8250 dsi_ctrl_hw_cmn_soft_reset sequence: recover a wedged controller before writing regs. */
 static void
-c2q_dsi_write_geom_and_reset(vm_offset_t dsi, uint32_t r058, uint32_t r05c, uint32_t r2ac)
+c2q_dsi_soft_reset(vm_offset_t dsi)
 {
 	uint32_t saved_ctrl = c2q_dsi_rd(dsi, C2Q_DSI_CTRL);
 	uint32_t saved_clk = c2q_dsi_rd(dsi, C2Q_DSI_CLK_CTRL);
 
 	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl & ~0x7u);
-	c2q_dsi_wr(dsi, 0x058u, r058);
-	c2q_dsi_wr(dsi, 0x05cu, r05c);
-	c2q_dsi_wr(dsi, 0x2acu, r2ac);
 	c2q_dsi_wr(dsi, C2Q_DSI_CLK_CTRL, saved_clk | C2Q_DSI_CLK_FORCE_ON);
 	c2q_dsi_wr(dsi, C2Q_DSI_SOFT_RESET, 1u);
 	IODelay(10);
 	c2q_dsi_wr(dsi, C2Q_DSI_SOFT_RESET, 0u);
 	c2q_dsi_wr(dsi, C2Q_DSI_CLK_CTRL, saved_clk);
+	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl);
+}
+
+/* SM8250 dsi_ctrl_timing_setup / dsi_ctrl_hw_cmn_setup_cmd_stream:
+ * Toggle CMD_MODE_EN (bit 2) off, update compression + MDP stream0 geometry, re-enable CMD_MODE_EN.
+ * Do NOT pulse DSI_SOFT_RESET afterward (that wipes/desyncs the new stream config). */
+static void
+c2q_dsi_update_cmd_geom(vm_offset_t dsi, uint32_t r058, uint32_t r05c, uint32_t r2ac)
+{
+	uint32_t saved_ctrl = c2q_dsi_rd(dsi, C2Q_DSI_CTRL);
+
+	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl & ~0x4u);
+	IODelay(10);
+	c2q_dsi_wr(dsi, 0x2a8u, 0x00003901u);
+	c2q_dsi_wr(dsi, 0x2acu, r2ac);
+	c2q_dsi_wr(dsi, 0x058u, r058);
+	c2q_dsi_wr(dsi, 0x05cu, r05c);
 	c2q_dsi_wr(dsi, C2Q_DSI_CTRL, saved_ctrl);
 }
 
@@ -595,6 +609,18 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	for (unsigned i = 0; i < 30u && (c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u; i++) {
 		IOSleep(1);
 	}
+	if ((c2q_dsi_rd(dsi, C2Q_DSI_STATUS) & 0x6u) != 0u || c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL) != 0u) {
+		uint32_t s0 = c2q_dsi_rd(dsi, C2Q_DSI_STATUS);
+		uint32_t f0 = c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS);
+		uint32_t t0 = c2q_dsi_rd(dsi, C2Q_DSI_TPG_CTRL);
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_CTRL, 0u);
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_FIFO_RESET, 1u);
+		IODelay(5);
+		c2q_dsi_wr(dsi, C2Q_DSI_TPG_FIFO_RESET, 0u);
+		c2q_dsi_soft_reset(dsi);
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: auto-recovered stuck DSI0 (sts=%08x->%08x fifo=%08x->%08x tpg=%08x)\n",
+		    s0, c2q_dsi_rd(dsi, C2Q_DSI_STATUS), f0, c2q_dsi_rd(dsi, C2Q_DSI_FIFO_STATUS), t0);
+	}
 	IOSleep(10);
 	uint32_t r_dc = c2q_dsi_read_reg_off(dsi, 0xdcu, 0u, 2u, false);
 	uint32_t id3 = (r_dc != 0xffffffffu) ? ((r_dc >> 16) & 0xffu) : 0u;
@@ -731,6 +757,9 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: diag-only (bit 12), panel restored to wqhd60ns\n");
 		return true;
 	}
+	if (diag_rw) {
+		c2q_fhd120_log_regs(dsi, "post_pps");
+	}
 	if (off_on) {
 		why = c2q_fhd120_send_checked(dsi, 0x29u, p_9f_un, sizeof(p_9f_un), false, "on29", 0, diag_rw);
 		if (why == NULL) {
@@ -766,6 +795,11 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		gC2qWqhdSaved.src_img_size[p] = flip_rd(b + C2Q_SSPP_SRC_IMG_SIZE);
 		gC2qWqhdSaved.lm_out[p] = flip_rd(FLIP_LM(p) + 4u);
 	}
+	if (diag_rw) {
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: saved src_img=%08x/%08x lm_out=%08x/%08x\n",
+		    gC2qWqhdSaved.src_img_size[0], gC2qWqhdSaved.src_img_size[1],
+		    gC2qWqhdSaved.lm_out[0], gC2qWqhdSaved.lm_out[1]);
+	}
 	for (unsigned d = 0; d < 2u; d++) {
 		uint32_t db = FLIP_MDP + 0x80000u + 0x400u * d;
 		for (unsigned r = 0; r < 10u; r++) {
@@ -786,9 +820,11 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 		uint32_t new_058 = (old_058 == 0x05a10039u) ? 0x04390039u : old_058;
 		uint32_t new_05c = (old_05c == 0x0c1001e0u) ? 0x090c0168u : old_05c;
 		uint32_t new_2ac = (old_2ac == 0x000002d0u) ? 0x0000021cu : old_2ac;
-		c2q_dsi_write_geom_and_reset(dsi, new_058, new_05c, new_2ac);
-		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0 reset geom 058:%08x->%08x 05c:%08x->%08x 2ac:%08x->%08x\n",
-		    old_058, new_058, old_05c, new_05c, old_2ac, new_2ac);
+		c2q_dsi_update_cmd_geom(dsi, new_058, new_05c, new_2ac);
+		IOLog("MiniIOMobileFramebuffer: c2q_fhd120: DSI0 cmd geom 058:%08x->%08x 05c:%08x->%08x 2ac:%08x->%08x (rb ctrl=%08x 058=%08x 05c=%08x 2a8=%08x 2ac=%08x)\n",
+		    old_058, new_058, old_05c, new_05c, old_2ac, new_2ac,
+		    c2q_dsi_rd(dsi, C2Q_DSI_CTRL), c2q_dsi_rd(dsi, 0x058u), c2q_dsi_rd(dsi, 0x05cu),
+		    c2q_dsi_rd(dsi, 0x2a8u), c2q_dsi_rd(dsi, 0x2acu));
 		/* 60 Hz tear-check at 2316 lines: 19.2M / (138 * 2316) = 60.08 Hz. */
 		flip_wr(i1 + 0x288u, 0x0018008au);
 		if (gC2qWqhdSaved.intf_294 == 3088u) {
@@ -857,7 +893,7 @@ c2q_fhd120_switch(vm_offset_t dsi, bool want_vrr120, bool use_dma_long)
 	uint32_t ctl = FLIP_CTL(flip.ctl);
 	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX | C2Q_CTL_FLUSH_INTF_IDX;
 	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
-	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << flip.intf);
+	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << (flip.intf > 0u ? flip.intf - 1u : 0u));
 	if ((flip_rd(ctl + FLIP_CTL_TOP) & (1u << 17)) != 0u) {
 		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, 0x1u);
 		flush_mask |= C2Q_CTL_FLUSH_M3D_IDX;
@@ -961,7 +997,7 @@ c2q_fhd120_restore_wqhd(void)
 		(void)c2q_dsi_send_pkt(dsi, 0x0au, false, wpps, sizeof(wpps), (gFhd120 & 256u) != 0u);
 		(void)c2q_dsi_send_pkt(dsi, 0x29u, false, p_9f_lk, sizeof(p_9f_lk), false);
 	}
-	c2q_dsi_write_geom_and_reset(dsi, gC2qWqhdSaved.dsi_stream[1],
+	c2q_dsi_update_cmd_geom(dsi, gC2qWqhdSaved.dsi_stream[1],
 	    gC2qWqhdSaved.dsi_stream[2], gC2qWqhdSaved.dsi_comp[2]);
 	flip_wr(i1 + 0x288u, gC2qWqhdSaved.intf_288);
 	flip_wr(i1 + 0x294u, gC2qWqhdSaved.intf_294);
@@ -979,7 +1015,7 @@ c2q_fhd120_restore_wqhd(void)
 	}
 	uint32_t flush_mask = flip.flush | (1u << 6) | (1u << 7) | C2Q_CTL_FLUSH_DSC_IDX | C2Q_CTL_FLUSH_INTF_IDX;
 	flip_wr(ctl + C2Q_CTL_DSC_FLUSH, 0x3u);
-	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << (flip.intf ? flip.intf : 1u));
+	flip_wr(ctl + C2Q_CTL_INTF_FLUSH, 1u << (flip.intf > 0u ? flip.intf - 1u : 0u));
 	if ((flip_rd(ctl + FLIP_CTL_TOP) & (1u << 17)) != 0u) {
 		flip_wr(ctl + C2Q_CTL_MERGE_3D_FLUSH, 0x1u);
 		flush_mask |= C2Q_CTL_FLUSH_M3D_IDX;

@@ -8,6 +8,7 @@
  * Next milestone: Broadcom PCIe FullMAC (bcmdhd msgbuf/DHD fw loader + rings + scan/join) hooked
  * into annibale_net_attach() + annibale_sta_attach().
  */
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
