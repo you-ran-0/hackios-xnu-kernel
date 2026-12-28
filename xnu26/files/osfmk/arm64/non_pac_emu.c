@@ -370,8 +370,10 @@ static uint64_t g_non_pac_m2_emu_cnt = 0;
 static uint64_t g_non_pac_m2_pacga_cnt = 0;
 static uint64_t g_non_pac_m2_ldra_cnt = 0;
 static uint64_t g_non_pac_m2_tagged_cnt = 0;
+static uint64_t g_non_pac_m2_rwfail_cnt = 0;
 static uint64_t g_non_pac_m2_other_cnt = 0;
 static uint32_t g_non_pac_m2_log_cnt = 0;
+static uint32_t g_non_pac_pacga_log_cnt = 0;
 
 int sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn);
 bool non_pac_rw_is_armed(void);
@@ -534,10 +536,22 @@ xnu_non_pac_try_rewrite_fused(uint64_t pc_untagged, uint32_t orig_insn, uint32_t
 				vm_map_address_t kva = page_kva + (pc_untagged & PAGE_MASK);
 				uint32_t m_page = *(const uint32_t *)page_kva;
 				uint32_t m_sub = *(const uint32_t *)(page_kva + (pc_untagged & 0x3000ULL));
-				if (m_page == 0xFEEDFACFu || m_page == 0xBEBAFECAu ||
-				    m_sub == 0xFEEDFACFu || m_sub == 0xBEBAFECAu) {
-					enable_preemption();
-					return 0;
+				bool page_hdr = (m_page == 0xFEEDFACFu || m_page == 0xBEBAFECAu);
+				bool sub_hdr = (m_sub == 0xFEEDFACFu || m_sub == 0xBEBAFECAu);
+				if (page_hdr || sub_hdr) {
+					/*
+					 * Never batch-scan a page containing a Mach-O / fat header,
+					 * because header/load-command bytes could match PAC opcodes.
+					 * Still rewrite the exact faulting instruction at pc_untagged
+					 * (proven executable by EL0 fetch; dyld_shared_cache dylibs like
+					 * libobjc.A.dylib place hot code such as objc_msgSend in page 0).
+					 */
+					if ((page_hdr && (pc_untagged & PAGE_MASK) < 32u) ||
+					    (sub_hdr && (pc_untagged & 0xFFFu) < 32u)) {
+						enable_preemption();
+						return 0;
+					}
+					batch_mode = 0u;
 				}
 				volatile uint32_t *slot = (volatile uint32_t *)kva;
 				uint32_t cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -817,11 +831,19 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 		} else if (g_non_pac_emu_mode >= 2) {
 			uint64_t n = os_atomic_inc(&g_non_pac_m2_emu_cnt, relaxed);
 			if (d.kind == NON_PAC_KIND_PACGA) {
-				os_atomic_inc(&g_non_pac_m2_pacga_cnt, relaxed);
+				uint64_t pg = os_atomic_inc(&g_non_pac_m2_pacga_cnt, relaxed);
+				if (irqs_on && os_atomic_load(&g_non_pac_pacga_log_cnt, relaxed) < 16u) {
+					os_atomic_inc(&g_non_pac_pacga_log_cnt, relaxed);
+					printf("non_pac_emu: pacga #%llu pc=0x%llx insn=0x%08x rd=%u rn=%u rm=%u\n",
+					    (unsigned long long)pg, (unsigned long long)pc_untagged,
+					    insn, (unsigned)d.rd, (unsigned)d.rn, (unsigned)d.rm);
+				}
 			} else if (d.kind == NON_PAC_KIND_LDRA) {
 				os_atomic_inc(&g_non_pac_m2_ldra_cnt, relaxed);
 			} else if (m2_reason == 2u) {
 				os_atomic_inc(&g_non_pac_m2_tagged_cnt, relaxed);
+			} else if (m2_reason == 3u) {
+				os_atomic_inc(&g_non_pac_m2_rwfail_cnt, relaxed);
 			} else {
 				os_atomic_inc(&g_non_pac_m2_other_cnt, relaxed);
 			}
@@ -833,19 +855,22 @@ sleh_non_pac_handle(arm_saved_state_t *state, uint32_t insn)
 				uint64_t c_pg = os_atomic_load(&g_non_pac_m2_pacga_cnt, relaxed);
 				uint64_t c_ld = os_atomic_load(&g_non_pac_m2_ldra_cnt, relaxed);
 				uint64_t c_tg = os_atomic_load(&g_non_pac_m2_tagged_cnt, relaxed);
+				uint64_t c_rf = os_atomic_load(&g_non_pac_m2_rwfail_cnt, relaxed);
 				uint64_t c_ot = os_atomic_load(&g_non_pac_m2_other_cnt, relaxed);
 				if (irqs_on) {
-					printf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu other=%llu)\n",
+					printf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu rwfail=%llu other=%llu)\n",
 					    (unsigned long long)n, (unsigned long long)pc_untagged,
 					    insn, (int)d.kind, m2_reason,
 					    (unsigned long long)c_pg, (unsigned long long)c_ld,
-					    (unsigned long long)c_tg, (unsigned long long)c_ot);
+					    (unsigned long long)c_tg, (unsigned long long)c_rf,
+					    (unsigned long long)c_ot);
 				} else {
-					kprintf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu other=%llu)\n",
+					kprintf("non_pac_emu: m2-emu #%llu pc=0x%llx insn=0x%08x kind=%d reason=%u (pacga=%llu ldra=%llu tagged=%llu rwfail=%llu other=%llu)\n",
 					    (unsigned long long)n, (unsigned long long)pc_untagged,
 					    insn, (int)d.kind, m2_reason,
 					    (unsigned long long)c_pg, (unsigned long long)c_ld,
-					    (unsigned long long)c_tg, (unsigned long long)c_ot);
+					    (unsigned long long)c_tg, (unsigned long long)c_rf,
+					    (unsigned long long)c_ot);
 				}
 			}
 		}
